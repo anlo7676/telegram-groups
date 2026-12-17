@@ -368,7 +368,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 						return err
 					}
 				}
-				if err := queue(t, Event{Chat: p.Chat, Kind: "menu"}, now()); err != nil {
+				if err := s.queueMenu(t, p.Chat); err != nil {
 					return err
 				}
 			case "review":

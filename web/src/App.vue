@@ -92,6 +92,7 @@ const labels: Row = {
   ask_unmute: "自助解禁出题",
   del: "删帖",
   menu: "命令菜单",
+  clear_menu: "清理历史菜单",
   external: "外部权限变化",
 };
 const login = reactive({ user: "", pass: "", code: "" });

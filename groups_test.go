@@ -745,6 +745,7 @@ func TestMySQL(t *testing.T) {
 	t.Run("failed_deliveries_and_legacy", func(t *testing.T) { testEdgeCases(t, db) })
 	t.Run("transition_safety", func(t *testing.T) { testTransitionSafety(t, db) })
 	t.Run("legacy_backfill", func(t *testing.T) { testImportBackfill(t, db) })
+	t.Run("menu_cleanup", func(t *testing.T) { testMenuCleanup(t, db) })
 	t.Run("external_unmute", func(t *testing.T) {
 		s.last.Store(now())
 		const group = -9090

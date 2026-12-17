@@ -7,8 +7,10 @@ services:
     environment:
       LISTEN: "0.0.0.0:7100"
       DB_DSN: ${DB_DSN:?configure a dedicated MySQL user}
-      BOT_TOKEN: ${BOT_TOKEN:?configure a separate bot}
+      BOT_TOKEN: ${BOT_TOKEN:?configure the bot token}
       BOT_MODE: ${BOT_MODE:-observe}
+      MENU_EXTRA_LANGUAGES: "${MENU_EXTRA_LANGUAGES:-}"
+      MENU_EXTRA_TARGETS: "${MENU_EXTRA_TARGETS:-}"
     ports:
       - "127.0.0.1:7100:7100"
     cap_drop: [ALL]

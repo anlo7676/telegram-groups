@@ -181,6 +181,7 @@ func (x *task) finish() error {
 	})
 }
 func (x *task) send(method string, p Params, out any) error {
+	isMenu := method == "setMyCommands" || method == "deleteMyCommands"
 	err := transact(x.ctx, x.db, func(t *sql.Tx) error {
 		if err := x.fence(x.ctx, t); err != nil {
 			return err
@@ -194,7 +195,7 @@ func (x *task) send(method string, p Params, out any) error {
 		}
 		if method == "sendMessage" {
 			_, err = t.Exec("INSERT INTO message_deliveries(job,chat,status,created) VALUES(?,?,'sending',?) ON DUPLICATE KEY UPDATE status='sending'", x.ID, p["chat_id"], now())
-		} else if method != "setMyCommands" {
+		} else if !isMenu {
 			_, err = t.Exec("INSERT INTO moderation_actions VALUES(?,?,?,?,?,'sending',?) ON DUPLICATE KEY UPDATE result='sending'", x.ID, x.Chat, x.UID, x.Actor, method, now())
 		}
 		return err
@@ -202,7 +203,7 @@ func (x *task) send(method string, p Params, out any) error {
 	if err != nil {
 		return err
 	}
-	x.moderated = method != "sendMessage" && method != "setMyCommands"
+	x.moderated = method != "sendMessage" && !isMenu
 	if method == "restrictChatMember" || method == "unbanChatMember" {
 		if err := x.requireCurrentMember(); err != nil {
 			return errConflict
@@ -235,6 +236,8 @@ func (s *Service) run(ctx context.Context, j Job) error {
 }
 func (x *task) process() error {
 	switch x.Kind {
+	case "clear_menu":
+		return x.clearMenu()
 	case "resolve":
 		e := x.Event
 		err := resolvePrompt(x.db.QueryRowContext(x.ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg), &e)
@@ -505,7 +508,7 @@ func (x *task) move(t *sql.Tx) error {
 	if _, err := t.Exec(`UPDATE scheduled_jobs SET chat=?,payload=JSON_SET(payload,'$.Chat',?) WHERE chat=? AND status='wait' AND kind NOT IN('migrate','cleanup')`, x.Other, x.Other, x.Chat); err != nil {
 		return err
 	}
-	return queue(t, Event{Kind: "menu", Chat: x.Other}, now())
+	return x.queueMenu(t, x.Other)
 }
 func (x *task) menu() error {
 	scope := Params{"type": "chat_administrators", "chat_id": x.Chat}

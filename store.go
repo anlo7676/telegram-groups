@@ -17,17 +17,18 @@ import (
 const metricSQL = "INSERT INTO daily_metrics VALUES(FLOOR((UNIX_TIMESTAMP()+28800)/86400),?,1) ON DUPLICATE KEY UPDATE amount=amount+1"
 
 type Service struct {
-	db        *sql.DB
-	api       Client
-	bot       User
-	observe   bool
-	local     bool
-	last      atomic.Int64
-	backlog   atomic.Bool
-	locks     [127]sync.Mutex
-	login     chan struct{}
-	writer    int64
-	loginRate loginLimiter
+	db            *sql.DB
+	api           Client
+	bot           User
+	observe       bool
+	local         bool
+	last          atomic.Int64
+	backlog       atomic.Bool
+	locks         [127]sync.Mutex
+	login         chan struct{}
+	writer        int64
+	loginRate     loginLimiter
+	menuLanguages []string
 }
 
 func (s *Service) lock(chat int64) *sync.Mutex { return &s.locks[uint64(chat)%uint64(len(s.locks))] }

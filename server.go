@@ -150,6 +150,11 @@ func Main(ctx context.Context, args []string) error {
 			return err
 		}
 	} else {
+		langs, extra, e := menuConfig(os.Getenv("MENU_EXTRA_LANGUAGES"), os.Getenv("MENU_EXTRA_TARGETS"))
+		if e != nil {
+			return e
+		}
+		s.menuLanguages = langs
 		if err = s.quarantinePreviousMode(ctx); err != nil {
 			return err
 		}
@@ -163,6 +168,9 @@ func Main(ctx context.Context, args []string) error {
 			return err
 		}
 		if err = s.api.call(ctx, "setMyCommands", Params{"commands": []Params{{"command": "verify", "description": "入群验证与补验"}, {"command": "unmute", "description": "私聊申请自助解禁"}, {"command": "help", "description": "群管理帮助"}}}, nil); err != nil {
+			return err
+		}
+		if err = s.syncMenus(ctx, extra); err != nil {
 			return err
 		}
 	}
