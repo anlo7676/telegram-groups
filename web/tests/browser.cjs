@@ -1,0 +1,104 @@
+const { chromium } = require("playwright-core");
+(async () => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROME_BIN,
+    headless: true,
+  });
+  try {
+    const page = await browser.newPage({
+      viewport: { width: 1280, height: 800 },
+    });
+    page.setDefaultTimeout(6500);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.goto(process.argv[2]);
+    await page.locator("input").nth(0).fill("qa");
+    await page.locator("input").nth(1).fill("local password");
+    await page.getByRole("button", { name: "登录" }).click();
+    await page.locator("article").first().waitFor();
+    for (const name of [
+      "群组管理",
+      "成员管理",
+      "任务队列",
+      "群管操作",
+      "消息投递",
+      "历史群管",
+      "后台审计",
+      "系统设置",
+    ]) {
+      await page.getByRole("button", { name, exact: true }).click();
+      await page.getByRole("heading", { name, exact: true }).waitFor();
+      if (name === "成员管理") {
+        await page.route("**/api/review", async (route) => {
+          const body = route.request().postDataJSON();
+          if (!body.version || body.id) throw Error("missing member version");
+          await route.fulfill({ json: { job: 101 } });
+        });
+        await page.route("**/api/review-status?id=101", route =>
+          route.fulfill({ json: { status: "done", note: "" } }));
+        await page.getByRole("button", { name: "重新核对" }).first().click();
+        await page.locator(".el-message-box .el-button--primary").click();
+        await page.getByText("成员核对完成").waitFor();
+        await page.locator("header .el-button:first-child:not(.is-loading)").first().waitFor();
+      }
+      if (name === "任务队列") {
+        await page.getByRole("button", { name: "仅关闭任务记录" }).first().click();
+        await page.getByText(/不会重放操作、解除限制/).waitFor();
+        await page.route("**/api/jobs?*", route => route.fulfill({ status: 503 }), { times: 1 });
+        const closed = page.waitForResponse(r => r.url().endsWith("/api/close"));
+        await page.locator(".el-message-box .el-button--primary").click();
+        if (!(await closed).ok()) throw Error("close failed");
+        await page.getByText("已关闭任务记录").waitFor();
+        await page.getByText(/操作已提交，但列表刷新失败/).waitFor();
+      }
+      if (name === "群组管理") {
+        await page
+          .getByRole("button", { name: "配置", exact: true })
+          .first()
+          .click();
+        await page.getByText("保存规则").waitFor();
+        await page.getByText("取消", { exact: true }).click();
+        await page.getByRole("button", {name:"按 ID 配置"}).click();
+        const box=page.locator(".el-message-box");
+        await box.locator("input").fill("-1");
+        await box.locator(".el-button--primary").click();
+        const save=page.getByRole("button", {name:"保存规则"});
+        await save.waitFor();
+        const result=page.waitForResponse(r=>r.url().endsWith("/api/save"));
+        await save.click();
+        const response=await result;
+        if(!response.ok())throw Error("rules save failed: "+await response.text());
+        await page.getByText("群规则已保存").waitFor();
+        await page.getByRole("button", { name: "按 ID 配置" }).click();
+        await box.locator("input").fill("-1");
+        await box.locator(".el-button--primary").click();
+        let saves = 0;
+        await page.route("**/api/save", (route) => {
+          saves++;
+          const data = route.request().postDataJSON();
+          if (!data.confirmOffline) return route.fulfill({ status: 412 });
+          return route.fulfill({ json: { offline: true } });
+        });
+        await save.click();
+        await page.getByText("确认离线停用", { exact: true }).waitFor();
+        await box.locator(".el-button--primary").click();
+        await page.getByText(/已离线关闭群规则/).waitFor();
+        if (saves !== 2) throw Error("unexpected offline confirmation count");
+      }
+    }
+    await page.setViewportSize({ width: 375, height: 800 });
+    await page.getByText("数据概览", { exact: true }).click();
+    await page.locator("article").first().waitFor();
+    await page.getByRole("button", { name: "退出" }).click();
+    await page.locator("input").first().waitFor();
+    if (errors.length) throw Error(errors.join(" "));
+    console.log(
+      "Browser login, navigation, rules dialog, mobile overview and logout passed",
+    );
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

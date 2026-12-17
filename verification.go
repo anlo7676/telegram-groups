@@ -113,6 +113,13 @@ func (x *task) verify() error {
 		if !me.can(false, false) {
 			return errConflict
 		}
+		latest, e := x.api.member(x.ctx, x.Chat, x.UID)
+		if e != nil {
+			return e
+		}
+		if !owns(*m, latest) || latest.Status != "restricted" {
+			return errConflict
+		}
 		if err := x.requireCurrentMember(); err != nil {
 			return err
 		}
@@ -121,7 +128,7 @@ func (x *task) verify() error {
 		var f Failure
 		if errors.As(err, &f) && f.Code >= 500 {
 			current, e := x.api.member(x.ctx, x.Chat, x.UID)
-			if e == nil && current.Status == "left" {
+			if e == nil && current.Status == "left" && x.requireCurrentMember() == nil {
 				err = nil
 			}
 		}
@@ -221,24 +228,26 @@ func (x *task) verify() error {
 		if x.backlog.Load() || x.last.Load() < max(m.Deadline+30, now()-50) {
 			return errAwaitDelivery
 		}
-		// One snapshot covers both sides of the private-to-group handoff and
-		// the transition from failed task to manually closed task.
-		var pending bool
-		err := x.db.QueryRowContext(x.ctx, `SELECT
- COALESCE(MAX(j.status IN ('wait','running')),0),
- v.submission_failed OR COALESCE(MAX(j.status='review'),0)
- FROM verification_sessions v LEFT JOIN scheduled_jobs j
- ON j.status IN ('wait','running','review') AND `+timelySubmission+`
- WHERE v.sid=? AND v.ended=0 GROUP BY v.sid,v.submission_failed`, m.SID).Scan(&pending, &needsReview)
-		if err != nil {
-			return err
-		}
-		if pending {
-			return errAwaitDelivery
-		}
 	default:
 		return errConflict
 	}
+	// One snapshot covers both sides of the private-to-group handoff and
+	// the transition from failed task to manually closed task.
+	var pending bool
+	err := x.db.QueryRowContext(x.ctx, `SELECT
+ COALESCE(MAX(j.status IN ('wait','running') AND (?='timeout' OR
+ (CAST(j.payload->>'$.Date' AS SIGNED),COALESCE(CAST(j.payload->>'$.Seq' AS SIGNED),0),j.id)<(?,?,?))),0),
+ v.submission_failed OR COALESCE(MAX(j.status='review'),0)
+ FROM verification_sessions v LEFT JOIN scheduled_jobs j
+ ON j.id<>? AND j.status IN ('wait','running','review') AND `+timelySubmission+`
+ WHERE v.sid=? AND v.ended=0 GROUP BY v.sid,v.submission_failed`, x.Kind, x.Date, x.Seq, x.ID, x.ID, m.SID).Scan(&pending, &needsReview)
+	if err != nil {
+		return err
+	}
+	if pending {
+		return errAwaitDelivery
+	}
+
 	// Do not penalize a member who asked for a question but never received it.
 	hadNotice := m.Prompt > 0 || (m.Notice > 0 && m.Question == "")
 	x.cleanup()

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"telegram-groups/internal/repository"
@@ -16,18 +17,20 @@ import (
 const metricSQL = "INSERT INTO daily_metrics VALUES(FLOOR((UNIX_TIMESTAMP()+28800)/86400),?,1) ON DUPLICATE KEY UPDATE amount=amount+1"
 
 type Service struct {
-	db      *sql.DB
-	api     Client
-	bot     User
-	observe bool
-	local   bool
-	last    atomic.Int64
-	backlog atomic.Bool
-	locks   [127]sync.Mutex
-	login   chan struct{}
+	db        *sql.DB
+	api       Client
+	bot       User
+	observe   bool
+	local     bool
+	last      atomic.Int64
+	backlog   atomic.Bool
+	locks     [127]sync.Mutex
+	login     chan struct{}
+	writer    int64
+	loginRate loginLimiter
 }
 
-func (s *Service) lock(chat int64) *sync.Mutex { return &s.locks[uint64(chat)%127] }
+func (s *Service) lock(chat int64) *sync.Mutex { return &s.locks[uint64(chat)%uint64(len(s.locks))] }
 func now() int64                               { return time.Now().Unix() }
 func encode(v any) string {
 	b, err := json.Marshal(v)
@@ -53,6 +56,9 @@ func queue(t *sql.Tx, e Event, due int64) error {
 }
 func (s *Service) ingest(ctx context.Context, list []Update) error {
 	return transact(ctx, s.db, func(t *sql.Tx) error {
+		if err := s.fence(ctx, t); err != nil {
+			return err
+		}
 		var next int64
 		for _, u := range list {
 			next = max(next, u.ID+1)
@@ -158,10 +164,13 @@ type Job struct {
 
 func (s *Service) claim(ctx context.Context) (j Job, err error) {
 	err = transact(ctx, s.db, func(t *sql.Tx) error {
+		if err := s.fence(ctx, t); err != nil {
+			return err
+		}
 		var raw []byte
 		err := t.QueryRow(`SELECT id,payload,attempts FROM scheduled_jobs j WHERE status='wait' AND due<=?
    AND NOT EXISTS(SELECT 1 FROM scheduled_jobs k WHERE k.chat=j.chat AND k.status IN ('running','sending'))
-   AND NOT EXISTS(SELECT 1 FROM scheduled_jobs m WHERE m.kind='migrate' AND m.status IN ('wait','running') AND m.id<j.id AND CAST(m.payload->>'$.Other' AS SIGNED)=j.chat)
+   AND NOT EXISTS(SELECT 1 FROM scheduled_jobs m WHERE m.kind='migrate' AND m.status IN ('wait','running') AND m.id<j.id AND m.target_chat=j.chat)
    ORDER BY due,id LIMIT 1 FOR UPDATE SKIP LOCKED`, now()).Scan(&j.ID, &raw, &j.Attempts)
 		if err != nil {
 			return err
@@ -176,69 +185,150 @@ func (s *Service) claim(ctx context.Context) (j Job, err error) {
 }
 func (s *Service) worker(ctx context.Context, jobs <-chan Job) {
 	for j := range jobs {
-		l := s.lock(j.Chat)
-		l.Lock()
+		unlock := s.lockJob(j)
 		err := s.run(ctx, j)
-		if errors.Is(err, errAwaitDelivery) {
-			if _, e := s.db.Exec("UPDATE scheduled_jobs SET status='wait',due=?,updated=? WHERE id=? AND status='running'", now()+5, now(), j.ID); e != nil {
-				slog.Warn("cannot defer timeout", "job", j.ID)
+		if err != nil {
+			saveErr := s.fail(ctx, j, err)
+			slog.Warn("job delayed or failed", "id", j.ID, "kind", j.Kind, "persisted", saveErr == nil)
+		}
+		unlock()
+	}
+}
+
+func (s *Service) fail(ctx context.Context, j Job, err error) error {
+	return transact(ctx, s.db, func(t *sql.Tx) error {
+		if e := s.fence(ctx, t); e != nil {
+			return e
+		}
+		var raw []byte
+		var current string
+		if e := t.QueryRow("SELECT status,payload FROM scheduled_jobs WHERE id=? FOR UPDATE", j.ID).Scan(&current, &raw); e != nil {
+			return e
+		}
+		if current != "running" && current != "sending" {
+			return nil
+		}
+		j.Event = Event{}
+		if e := json.Unmarshal(raw, &j.Event); e != nil {
+			return e
+		}
+		if errors.Is(err, errAwaitDelivery) && current == "running" {
+			if j.FirstWait == 0 {
+				j.FirstWait = now()
 			}
-		} else if err != nil {
-			var f Failure
-			api := errors.As(err, &f)
-			status := "review"
-			note := "本地处理失败"
-			delay := min(900, 2<<min(j.Attempts, 9))
-			if api {
-				_, _ = s.db.Exec(metricSQL, "api_errors")
-				note = f.Error()
-				delay = max(delay, f.Retry)
+			if now()-j.FirstWait < 1800 {
+				_, e := t.Exec("UPDATE scheduled_jobs SET status='wait',due=?,updated=?,payload=?,note='等待同步成员或答题事件' WHERE id=?", now()+5+rand.Int64N(4), now(), encode(j.Event), j.ID)
+				return e
 			}
-			if errors.Is(err, errConflict) {
-				note = errConflict.Error()
+			err = errConflict
+		}
+
+		var f Failure
+		api := errors.As(err, &f)
+		status := "review"
+		note := "本地处理失败"
+		delay := retryDelay(j.Attempts)
+		if api {
+			if _, e := t.Exec(metricSQL, "api_errors"); e != nil {
+				return e
 			}
-			if !errors.Is(err, errConflict) && (!api || f.Code == 429 || f.Code >= 500) && j.Attempts < 5 {
-				status = "wait"
-			}
-			// A crash or ambiguous response after publishing a mutation must not replay it.
-			outcome := "unknown"
-			if f.Code >= 400 && f.Code < 500 {
-				outcome = "denied"
-			}
-			_, saveErr := s.db.Exec(`UPDATE scheduled_jobs j
+			note = f.Error()
+			delay = max(delay, f.Retry)
+		}
+		if errors.Is(err, errConflict) {
+			note = errConflict.Error()
+		}
+		if !errors.Is(err, errConflict) && (!api || f.Code == 429 || f.Code >= 500) && j.Attempts < 5 {
+			status = "wait"
+		}
+		// A crash or ambiguous response after publishing a mutation must not replay it.
+		outcome := "unknown"
+		if f.Code >= 400 && f.Code < 500 {
+			outcome = "denied"
+		}
+		_, saveErr := t.Exec(`UPDATE scheduled_jobs j
  LEFT JOIN moderation_actions a ON a.job=j.id AND a.result='sending'
  LEFT JOIN message_deliveries d ON d.job=j.id AND d.status='sending'
  SET j.note=?,j.attempts=j.attempts+1,j.due=?,j.updated=?,a.result=?,d.status=?,
  j.status=IF(j.status='sending' AND ?<>429,'review',?) WHERE j.id=? AND j.status IN('running','sending')`,
-				note, now()+int64(delay), now(), outcome, outcome, f.Code, status, j.ID)
-			if saveErr == nil && (j.Kind == "join" || j.Kind == "ask" || j.Kind == "cancel" || j.Kind == "unlock" || j.Kind == "kick" || j.Kind == "release" || j.Kind == "timeout") {
-				saveErr = s.flagReview(ctx, j)
-			}
-			slog.Warn("job failed", "id", j.ID, "kind", j.Kind, "reason", note, "persisted", saveErr == nil)
+			note, now()+int64(delay), now(), outcome, outcome, f.Code, status, j.ID)
+		if saveErr != nil {
+			return saveErr
 		}
-		l.Unlock()
-	}
+		return flagReviewTx(ctx, t, j)
+	})
+}
+
+func retryDelay(attempt int) int {
+	base := 2 << min(max(attempt, 0), 9)
+	return min(900, base+rand.IntN(base/2+1))
 }
 
 // A failed transition must remain visible on the member page. Job closure alone
 // must not operate on Telegram or silently lose a pending restriction.
 func (s *Service) flagReview(ctx context.Context, j Job) error {
+	return transact(ctx, s.db, func(t *sql.Tx) error { return flagReviewTx(ctx, t, j) })
+}
+
+const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','expire','external','leave')"
+
+func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	var status string
-	if err := s.db.QueryRowContext(ctx, "SELECT status FROM scheduled_jobs WHERE id=?", j.ID).Scan(&status); err != nil {
+	var marked bool
+	if err := t.QueryRowContext(ctx, "SELECT status,JSON_CONTAINS_PATH(payload,'one','$.Reconciled') FROM scheduled_jobs WHERE id=? FOR UPDATE", j.ID).Scan(&status, &marked); err != nil {
 		return err
 	}
-	if status != "review" {
+	if status != "review" || marked {
 		return nil
 	}
-	m, err := s.state(ctx, j.Chat, j.UID)
+	if _, err := t.Exec("UPDATE scheduled_jobs SET payload=JSON_SET(payload,'$.Reconciled',1) WHERE id=?", j.ID); err != nil {
+		return err
+	}
+	switch j.Kind {
+	case "join", "ask", "cancel", "unlock", "kick", "timeout", "release", "mute", "unmute", "expire", "external", "leave":
+	default:
+		return nil
+	}
+	if j.Kind == "mute" || j.Kind == "unmute" {
+		var target int64
+		err := t.QueryRow("SELECT uid FROM moderation_actions WHERE job=? AND result='unknown' AND action='restrictChatMember'", j.ID).Scan(&target)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		j.UID = target
+	}
+	m, err := readState(ctx, t, j.Chat, j.UID)
 	if err != nil {
 		return err
 	}
-	if j.Kind == "join" {
+	if j.Kind == "external" || j.Kind == "leave" {
+		if j.Date < m.Stamp || j.Date == m.Stamp && j.Seq <= m.Seq {
+			return nil
+		}
+		m.Stamp, m.Seq = j.Date, j.Seq
+		if m.Phase == "review" {
+			return m.save(t)
+		}
+	} else if j.Kind == "join" {
 		if j.Date < m.Stamp || j.Date == m.Stamp && j.Seq <= m.Seq {
 			return nil
 		}
 		m = State{Chat: j.Chat, UID: j.UID, Name: j.Name, Phase: "pending", Owned: -1, Stamp: j.Date, Seq: j.Seq}
+	} else if j.Kind == "mute" || j.Kind == "unmute" {
+		if m.Phase == "review" || (j.Generation != 0 && j.Generation != m.Seq) || j.Date < m.Stamp || j.Date < m.CommandDate || j.Date == m.CommandDate && j.Seq <= m.CommandSeq {
+			return nil
+		}
+		m.CommandDate, m.CommandSeq = j.Date, j.Seq
+		if j.Kind == "mute" && j.IntendedUntil > 0 {
+			m.Manual = j.IntendedUntil
+		}
+	} else if j.Kind == "expire" {
+		if m.Seq != j.Generation || m.Phase == "review" || m.Owned <= 0 || m.Manual > now() || m.verifying() {
+			return nil
+		}
 	} else if j.Kind == "release" {
 		if m.Owned != 0 || m.verifying() || m.Phase == "review" || j.Generation != m.Seq {
 			return nil
@@ -253,14 +343,12 @@ func (s *Service) flagReview(ctx context.Context, j Job) error {
 	}
 	m.ReviewFrom = m.Phase
 	m.Phase = "review"
-	return transact(ctx, s.db, func(t *sql.Tx) error {
-		if m.Notice > 0 {
-			if err := queue(t, Event{Kind: "cleanup", Chat: j.Chat, Msg: m.Notice}, now()); err != nil {
-				return err
-			}
+	if m.Notice > 0 {
+		if err := queue(t, Event{Kind: "cleanup", Chat: j.Chat, Msg: m.Notice}, now()); err != nil {
+			return err
 		}
-		return m.save(t)
-	})
+	}
+	return m.save(t)
 }
 func (s *Service) dispatch(ctx context.Context) {
 	jobs := make(chan Job)
@@ -307,8 +395,21 @@ func (s *Service) prune(ctx context.Context) {
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {
-			if _, err := s.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s < ? LIMIT 1000", pair.condition), now()-pair.days*86400); err != nil {
-				slog.Warn("retention failed")
+			until := time.Now().Add(2 * time.Second)
+			for batch := 0; batch < 40; batch++ {
+				res, err := s.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s < ? LIMIT 1000", pair.condition), now()-pair.days*86400)
+				if err != nil {
+					slog.Warn("retention failed", "table", pair.condition)
+					break
+				}
+				n, _ := res.RowsAffected()
+				if n < 1000 {
+					break
+				}
+				if batch == 39 || time.Now().After(until) {
+					slog.Warn("retention budget reached", "table", pair.condition)
+					break
+				}
 			}
 		}
 		select {

@@ -17,11 +17,6 @@ secrets.*
 *.local
 
 # Local verification
-*_test.go
-tests/
-test/
-*.test.*
-*.spec.*
 coverage/
 coverage.out
 playwright-report/

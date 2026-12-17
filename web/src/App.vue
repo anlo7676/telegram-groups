@@ -28,7 +28,8 @@ const titles: Record<string, string> = {
   job: "任务",
   msg: "消息",
   status: "处理状态",
-  attempts: "重试",
+  attempts: "失败次数",
+  intended_until: "预期限制截止时间",
   note: "备注",
   due: "计划时间",
   actor: "操作人",
@@ -106,10 +107,11 @@ const shown = computed(() =>
   ),
 );
 const fields = computed(() =>
-  Object.keys(rows.value[0] || {}).filter((k) => k !== "rules"),
+  Object.keys(rows.value[0] || {}).filter((k) => !["rules","version"].includes(k)),
 );
 const metrics = computed(() => Object.entries(rows.value[0] || {}));
 const fmt = (key: string, value: any) =>
+  key === "intended_until" ? (value == null ? "—" : Number(value) === -1 ? "解除限制" : Number(value) === 0 ? "长期限制" : new Date(Number(value)*1000).toLocaleString()) :
   key === "delivery" && value === "pending" ? "待投递" :
   ["due", "stamp", "manual_until", "created"].includes(key)
     ? value
@@ -118,6 +120,9 @@ const fmt = (key: string, value: any) =>
     : ["kind", "action", "result", "delivery", "status", "phase", "review_from", "state"].includes(key)
       ? (labels[value] ?? value)
       : value;
+class ApiError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
 async function api(path: string, data?: Row) {
   const res = await fetch("/api/" + path, {
     method: data ? "POST" : "GET",
@@ -127,9 +132,9 @@ async function api(path: string, data?: Row) {
     },
     body: data ? JSON.stringify(data) : undefined,
   });
-  if (res.status === 401) session.value = {};
+  if (res.status === 401) { session.value = {}; modal.value = false; }
   if (res.status === 412 && path === "save") return { confirmOffline: true };
-  if (!res.ok) throw Error(await res.text());
+  if (!res.ok) throw new ApiError(res.status, await res.text());
   return res.json();
 }
 async function run(fn: () => Promise<void>) {
@@ -143,12 +148,28 @@ async function run(fn: () => Promise<void>) {
     busy.value = false;
   }
 }
+const cursors: string[] = [];
 async function load(name = tab.value, n = page.value) {
-  const data = await api(name + "?page=" + n);
+  let before = "";
+  if (["jobs", "members"].includes(name) && n > 1) {
+    if (n > page.value) {
+      const last = rows.value.at(-1)!;
+      cursors[n] = JSON.stringify(name === "jobs"
+        ? [Number(last.status === "review"), last.id]
+        : [Number(last.phase === "review"), last.stamp, last.chat, last.uid]);
+    }
+    before = "&before=" + encodeURIComponent(cursors[n]);
+  }
+  const data = await api(name + "?page=" + n + before);
+  if (n === 1) cursors.length = 0;
   session.value = data;
   tab.value = name;
   page.value = n;
   search.value = "";
+}
+async function refreshAfterWrite() {
+  try { await load(); }
+  catch { ElMessage.warning("操作已提交，但列表刷新失败，请重新登录或刷新查看。"); }
 }
 function saveOptions() {
   run(async () => {
@@ -157,8 +178,8 @@ function saveOptions() {
       "日志与安全设置",
     );
     await api("settings", { settings: session.value.settings });
-    await load();
     ElMessage.success("设置已更新");
+    await refreshAfterWrite();
   });
 }
 function signIn() {
@@ -202,12 +223,12 @@ function save() {
       result = await api("save", { ...payload, confirmOffline: true });
     }
     modal.value = false;
-    await load();
     if (result?.offline) {
       ElMessage.warning("已离线关闭群规则。未修改 Telegram 权限，请人工核对待复核成员。");
     } else {
       ElMessage.success("群规则已保存");
     }
+    await refreshAfterWrite();
   });
 }
 function inspect(row: Row) {
@@ -230,23 +251,43 @@ function review(row: Row) {
     await ElMessageBox.confirm(
       member
         ? "仅当成员已恢复普通权限才结束复核。已通过的成员保留通过状态，仍需验证的成员转为待补验。"
-        : "确认已在 Telegram 核实结果？关闭后不会重放操作。",
+        : "此操作仅关闭任务记录，不会重放操作、解除限制或结束成员复核。请先在 Telegram 核实结果，并在成员管理中检查对应成员。",
       "人工核对",
     );
-    await api(member ? "review" : "close", {
+    const result = await api(member ? "review" : "close", {
       chat: row.chat,
       uid: row.uid,
       id: row.id,
+      version: row.version,
     });
-    await load();
-    ElMessage.success(member ? "已安排核对" : "已关闭记录");
+    if (member) {
+      const task = `核对任务 #${result.job}`;
+      ElMessage.info(task + " 已提交");
+      try {
+        for (let i = 0; i < 6; i++) {
+          await new Promise(resolve => setTimeout(resolve, 600));
+          const state = await api("review-status?id=" + result.job);
+          if (state.status === "done") {
+            if (state.note) ElMessage.warning(state.note);
+            else ElMessage.success("成员核对完成");
+            break;
+          }
+          if (state.status === "review") {
+            ElMessage.warning(task + " 未完成，" + state.note);
+            break;
+          }
+          if (i === 5) ElMessage.info(task + " 仍在处理，请在任务队列查看结果");
+        }
+      } catch { ElMessage.warning(task + " 已提交，暂时无法获取结果"); }
+    } else ElMessage.success("已关闭任务记录");
+    await refreshAfterWrite();
   });
 }
 onMounted(async () => {
   try {
     await load();
   } catch (e) {
-    if (session.value.user) ElMessage.error(String(e));
+    if (!(e instanceof ApiError && e.status === 401)) ElMessage.error("管理服务暂不可用，请稍后刷新。");
   }
 });
 </script>
@@ -452,9 +493,9 @@ onMounted(async () => {
                 "
                 type="primary"
                 link
-                :disabled="session.observe"
+                :disabled="session.observe || busy"
                 @click="review(row)"
-                >{{ tab === "members" ? "重新核对" : "确认已处理" }}</el-button
+                >{{ tab === "members" ? "重新核对" : "仅关闭任务记录" }}</el-button
               ></template
             >
           </el-table-column></el-table

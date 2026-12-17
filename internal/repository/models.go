@@ -5,6 +5,7 @@
 package repository
 
 import (
+	"database/sql"
 	"encoding/json"
 )
 
@@ -66,6 +67,8 @@ type Member struct {
 	ReviewFrom  string
 	CommandDate int64
 	CommandSeq  int64
+	Revision    int64
+	NeedsReview sql.NullInt16
 }
 
 type MessageDelivery struct {
@@ -99,16 +102,18 @@ type PollingState struct {
 }
 
 type ScheduledJob struct {
-	ID       int64
-	Chat     int64
-	Uid      int64
-	Kind     string
-	Payload  json.RawMessage
-	Due      int64
-	Attempts int32
-	Status   string
-	Note     string
-	Updated  int64
+	ID          int64
+	Chat        int64
+	Uid         int64
+	Kind        string
+	Payload     json.RawMessage
+	Due         int64
+	Attempts    int32
+	Status      string
+	Note        string
+	Updated     int64
+	TargetChat  sql.NullInt64
+	NeedsReview sql.NullInt16
 }
 
 type Setting struct {

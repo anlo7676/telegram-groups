@@ -16,10 +16,13 @@ import (
 	"golang.org/x/term"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"telegram-groups/internal/repository"
 	"time"
 )
@@ -79,23 +82,59 @@ func parse(r *http.Request, v any) bool {
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	return err == nil && media == "application/json" && d.Decode(v) == nil && d.Decode(&struct{}{}) == io.EOF
 }
-func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
-	select {
-	case s.login <- struct{}{}:
-		defer func() { <-s.login }()
-	default:
-		http.Error(w, "请稍后登录", 429)
-		return
+
+type loginLimiter struct {
+	sync.Mutex
+	buckets map[string]int
+	minute  int64
+}
+
+func (l *loginLimiter) allow(name, addr string, at int64) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = addr
 	}
+	account := "user:" + strings.ToLower(strings.TrimSpace(name))
+	source := "ip:" + host
+	l.Lock()
+	defer l.Unlock()
+	if l.buckets == nil || l.minute != at/60 {
+		l.buckets = make(map[string]int)
+		l.minute = at / 60
+	}
+	if l.buckets[account] >= 10 || l.buckets[source] >= 60 || len(l.buckets) >= 8192 {
+		return false
+	}
+	l.buckets[account]++
+	l.buckets[source]++
+	return true
+}
+
+func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
 	var p struct{ User, Pass, Code string }
 	if !parse(r, &p) {
 		http.Error(w, "格式错误", 400)
+		return
+	}
+	if !s.loginRate.allow(p.User, r.RemoteAddr, now()) {
+		http.Error(w, "登录请求过多，请稍后重试", 429)
+		return
+	}
+	select {
+	case s.login <- struct{}{}:
+	default:
+		http.Error(w, "请稍后登录", 429)
 		return
 	}
 	var salt, hash []byte
 	var key string
 	err := s.db.QueryRowContext(r.Context(), "SELECT salt,hash,totp FROM admin_users WHERE username=?", p.User).Scan(&salt, &hash, &key)
 	valid := subtle.ConstantTimeCompare(password([]byte(p.Pass), salt), hash) == 1 && err == nil
+	<-s.login
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		http.Error(w, "登录服务暂不可用", 503)
+		return
+	}
 	if valid && key != "" {
 		valid, _ = totp.ValidateCustom(p.Code, key, time.Now(), totp.ValidateOpts{Period: 30, Skew: 0, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
 		if valid {
@@ -154,7 +193,26 @@ func (s *Service) routes(site fs.FS) http.Handler {
 		id := digest(cookie.Value)
 		sess, err := q.GetSession(r.Context(), id)
 		if err != nil {
-			http.Error(w, "会话失效", 401)
+			if errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "会话失效", 401)
+			} else {
+				slog.Error("session lookup failed", "error", err)
+				http.Error(w, "会话服务暂不可用", 503)
+			}
+			return
+		}
+		if r.Method == "GET" && r.URL.Path == "/api/review-status" {
+			id, e := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
+			var status, note string
+			if e != nil || id <= 0 {
+				http.Error(w, "编号无效", 400)
+				return
+			}
+			if e = s.db.QueryRowContext(r.Context(), "SELECT status,note FROM scheduled_jobs WHERE id=? AND kind='review'", id).Scan(&status, &note); e != nil {
+				http.Error(w, "无法获取复核结果", 503)
+				return
+			}
+			respond(w, Params{"status": status, "note": note})
 			return
 		}
 		if r.Method == "GET" {
@@ -185,6 +243,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			Settings       Options
 			ConfirmPending *int
 			ConfirmOffline bool
+			Version        string
 		}
 		if !parse(r, &p) {
 			http.Error(w, "请求参数错误", 400)
@@ -220,6 +279,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 		var c Chat
 		var me Member
 		var offline bool
+		var reviewID int64
 		if action == "save" {
 			if p.Chat >= 0 || !p.Rules.valid() {
 				http.Error(w, "配置超出范围或群 ID 无效", 400)
@@ -253,6 +313,9 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			}
 		}
 		err = transact(r.Context(), s.db, func(t *sql.Tx) error {
+			if err := s.fence(r.Context(), t); err != nil {
+				return err
+			}
 			switch action {
 			case "settings":
 				if !p.Settings.valid() {
@@ -307,8 +370,23 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				if p.Chat >= 0 || p.UID <= 0 {
 					return errConflict
 				}
-				if err := queue(t, Event{Chat: p.Chat, UID: p.UID, Kind: "review"}, now()); err != nil {
-					return err
+				m, e := readState(r.Context(), t, p.Chat, p.UID)
+				if e != nil {
+					return e
+				}
+				if p.Version != memberVersion(m) || m.Phase != "review" && m.Phase != "unlocking" && m.Phase != "kicking" {
+					return errConflict
+				}
+				var busy bool
+				if e = t.QueryRow("SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE chat=? AND uid=? AND kind='review' AND status IN('wait','running','sending'))", p.Chat, p.UID).Scan(&busy); e != nil || busy {
+					return errConflict
+				}
+				ev := Event{Chat: p.Chat, UID: p.UID, Kind: "review", Generation: m.Revision, Phase: m.Phase, SID: m.SID}
+				if e = queue(t, ev, now()); e != nil {
+					return e
+				}
+				if e = t.QueryRow("SELECT LAST_INSERT_ID()").Scan(&reviewID); e != nil {
+					return e
 				}
 			case "close":
 				if err := closeReview(t, p.ID, p.Chat); err != nil {
@@ -316,6 +394,9 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				}
 			default:
 				return errConflict
+			}
+			if reviewID > 0 {
+				p.ID = reviewID
 			}
 			if p.ID > 0 {
 				action += " " + strconv.FormatInt(p.ID, 10)
@@ -325,6 +406,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 		})
 		if err != nil {
 			http.Error(w, "操作未完成，请核对数据", 409)
+			return
+		}
+		if reviewID > 0 {
+			respond(w, Params{"job": reviewID})
 			return
 		}
 		if offline {
@@ -337,7 +422,26 @@ func (s *Service) routes(site fs.FS) http.Handler {
 	return r
 }
 
+func memberVersion(m State) string {
+	return strconv.FormatInt(m.Revision, 10)
+}
+
 func closeReview(t *sql.Tx, id, chat int64) error {
+	var raw []byte
+	var kind string
+	if err := t.QueryRow("SELECT kind,payload FROM scheduled_jobs WHERE id=? AND chat=? AND status='review' FOR UPDATE", id, chat).Scan(&kind, &raw); err != nil {
+		return err
+	}
+	var j Job
+	j.ID = id
+	if err := json.Unmarshal(raw, &j.Event); err != nil {
+		return err
+	}
+	if j.Kind == kind && chat < 0 {
+		if err := flagReviewTx(context.Background(), t, j); err != nil {
+			return err
+		}
+	}
 	// Keep the outcome on this round, not the submitted answer. Both changes
 	// must be visible together to a racing timeout on the group worker.
 	if _, err := t.Exec(`UPDATE verification_sessions v JOIN scheduled_jobs j ON `+timelySubmission+`
@@ -384,7 +488,7 @@ func disableOffline(t *sql.Tx, chat int64, rules Rules, status string) error {
 	if _, err := t.Exec("UPDATE verification_sessions SET ended=? WHERE chat=? AND ended=0", now(), chat); err != nil {
 		return err
 	}
-	_, err := t.Exec(`UPDATE members SET review_from=phase,phase='review',sid=''
+	_, err := t.Exec(`UPDATE members SET revision=revision+1,review_from=phase,phase='review',sid=''
       WHERE chat=? AND phase<>'review' AND (phase IN ('held','pending','unlocking','kicking') OR owned=0)`, chat)
 	return err
 }
@@ -421,8 +525,8 @@ var views = map[string]string{
  (SELECT COUNT(*) FROM members WHERE phase='passed') passed`,
 	"legacy":     `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
 	"groups":     `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
-	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp FROM members ORDER BY phase='review' DESC,stamp DESC,chat,uid",
-	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due FROM scheduled_jobs ORDER BY status='review' DESC,id DESC",
+	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version FROM members FORCE INDEX (member_list) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC",
+	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
 	"actions":    "SELECT job,chat,uid,actor,action,result,created FROM moderation_actions ORDER BY job DESC",
 	"deliveries": "SELECT job,chat,msg,status,created FROM message_deliveries ORDER BY job DESC",
 	"audit":      "SELECT username,action,chat,uid,created FROM audit_logs ORDER BY id DESC",
@@ -435,7 +539,28 @@ func (s *Service) list(r *http.Request) ([]Params, error) {
 		return nil, errConflict
 	}
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	rows, err := s.db.QueryContext(r.Context(), query+" LIMIT 50 OFFSET ?", max(0, min(page-1, 100000))*50)
+	args := []any{}
+	cursor := r.URL.Query().Get("before")
+	if cursor != "" {
+		var values []int64
+		if json.Unmarshal([]byte(cursor), &values) != nil {
+			return nil, errConflict
+		}
+		base, order, _ := strings.Cut(query, " ORDER BY ")
+		switch {
+		case r.URL.Path == "/api/jobs" && len(values) == 2:
+			query = base + " WHERE needs_review<? OR (needs_review=? AND id<?) ORDER BY " + order
+			args = []any{values[0], values[0], values[1]}
+		case r.URL.Path == "/api/members" && len(values) == 4:
+			query = base + " WHERE needs_review<? OR (needs_review=? AND (stamp<? OR (stamp=? AND (chat<? OR (chat=? AND uid<?))))) ORDER BY " + order
+			args = []any{values[0], values[0], values[1], values[1], values[2], values[2], values[3]}
+		default:
+			return nil, errConflict
+		}
+		page = 1
+	}
+	args = append(args, max(0, min(page-1, 100000))*50)
+	rows, err := s.db.QueryContext(r.Context(), query+" LIMIT 50 OFFSET ?", args...)
 	if err != nil {
 		return nil, err
 	}

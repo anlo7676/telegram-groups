@@ -36,7 +36,7 @@ func (r Rules) valid() bool {
 type State struct {
 	Chat, UID, Manual, Owned, Receipt, Stamp, Seq int64
 	Phase, SID, Name, ReviewFrom                  string
-	CommandDate, CommandSeq                       int64
+	Revision, CommandDate, CommandSeq             int64
 	Policy                                        Rules
 	Deadline, Cooldown, Prompt, Notice            int64
 	Attempts                                      int
@@ -47,8 +47,16 @@ func (m State) verifying() bool {
 	return m.Phase == "pending" || m.Phase == "held" || m.Phase == "unlocking" || m.Phase == "kicking"
 }
 func (s *Service) state(ctx context.Context, chat, uid int64) (State, error) {
+	return readState(ctx, s.db, chat, uid)
+}
+
+type rowReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func readState(ctx context.Context, q rowReader, chat, uid int64) (State, error) {
 	m := State{Chat: chat, UID: uid, Owned: -1, Phase: "none"}
-	err := s.db.QueryRowContext(ctx, "SELECT phase,sid,manual_until,owned,receipt,stamp,seq,name,review_from,command_date,command_seq FROM members WHERE chat=? AND uid=?", chat, uid).Scan(&m.Phase, &m.SID, &m.Manual, &m.Owned, &m.Receipt, &m.Stamp, &m.Seq, &m.Name, &m.ReviewFrom, &m.CommandDate, &m.CommandSeq)
+	err := q.QueryRowContext(ctx, "SELECT phase,sid,manual_until,owned,receipt,stamp,seq,name,review_from,command_date,command_seq,revision FROM members WHERE chat=? AND uid=?", chat, uid).Scan(&m.Phase, &m.SID, &m.Manual, &m.Owned, &m.Receipt, &m.Stamp, &m.Seq, &m.Name, &m.ReviewFrom, &m.CommandDate, &m.CommandSeq, &m.Revision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return m, nil
 	}
@@ -56,7 +64,7 @@ func (s *Service) state(ctx context.Context, chat, uid int64) (State, error) {
 		return m, err
 	}
 	var raw []byte
-	err = s.db.QueryRowContext(ctx, "SELECT policy,deadline,cooldown,attempts,question,prompt,notice FROM verification_sessions WHERE sid=?", m.SID).Scan(&raw, &m.Deadline, &m.Cooldown, &m.Attempts, &m.Question, &m.Prompt, &m.Notice)
+	err = q.QueryRowContext(ctx, "SELECT policy,deadline,cooldown,attempts,question,prompt,notice FROM verification_sessions WHERE sid=?", m.SID).Scan(&raw, &m.Deadline, &m.Cooldown, &m.Attempts, &m.Question, &m.Prompt, &m.Notice)
 	if err == nil {
 		err = json.Unmarshal(raw, &m.Policy)
 	}
@@ -68,7 +76,7 @@ func (m State) save(t *sql.Tx) error {
 		sid = m.SID
 	}
 	_, err := t.Exec(`INSERT INTO members (chat,uid,phase,sid,manual_until,owned,receipt,stamp,seq,name,review_from,command_date,command_seq)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE phase=?,sid=?,manual_until=?,owned=?,receipt=?,stamp=?,seq=?,name=?,review_from=?,command_date=?,command_seq=?`, m.Chat, m.UID, m.Phase, sid, m.Manual, m.Owned, m.Receipt, m.Stamp, m.Seq, m.Name, m.ReviewFrom, m.CommandDate, m.CommandSeq, m.Phase, sid, m.Manual, m.Owned, m.Receipt, m.Stamp, m.Seq, m.Name, m.ReviewFrom, m.CommandDate, m.CommandSeq)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE revision=revision+1,phase=?,sid=?,manual_until=?,owned=?,receipt=?,stamp=?,seq=?,name=?,review_from=?,command_date=?,command_seq=?`, m.Chat, m.UID, m.Phase, sid, m.Manual, m.Owned, m.Receipt, m.Stamp, m.Seq, m.Name, m.ReviewFrom, m.CommandDate, m.CommandSeq, m.Phase, sid, m.Manual, m.Owned, m.Receipt, m.Stamp, m.Seq, m.Name, m.ReviewFrom, m.CommandDate, m.CommandSeq)
 	if err != nil {
 		return err
 	}
@@ -113,11 +121,19 @@ func (x *task) add(kind string, due int64, arg string, msg int64) {
 }
 func (x *task) finish() error {
 	return transact(x.ctx, x.db, func(t *sql.Tx) error {
+		if err := x.fence(x.ctx, t); err != nil {
+			return err
+		}
+		if x.Kind == "migrate" {
+			if err := x.move(t); err != nil {
+				return err
+			}
+		}
 		if x.Kind == "seen_join" {
 			_, err := t.Exec("UPDATE scheduled_jobs SET kind='seen_join',status='review',note='停用期间入群，仅供核对',updated=?,payload=JSON_OBJECT() WHERE id=? AND status='running'", now(), x.ID)
 			return err
 		}
-		res, err := t.Exec("UPDATE scheduled_jobs SET status='done', updated=?,payload=JSON_OBJECT() WHERE id=? AND status IN('running','sending')", now(), x.ID)
+		res, err := t.Exec("UPDATE scheduled_jobs SET status='done',note='', updated=?,payload=JSON_OBJECT() WHERE id=? AND status IN('running','sending')", now(), x.ID)
 		if err != nil {
 			return err
 		}
@@ -161,7 +177,10 @@ func (x *task) finish() error {
 }
 func (x *task) send(method string, p Params, out any) error {
 	err := transact(x.ctx, x.db, func(t *sql.Tx) error {
-		res, err := t.Exec("UPDATE scheduled_jobs SET status='sending',updated=? WHERE id=? AND status='running'", now(), x.ID)
+		if err := x.fence(x.ctx, t); err != nil {
+			return err
+		}
+		res, err := t.Exec("UPDATE scheduled_jobs SET status='sending',updated=?,uid=?,payload=? WHERE id=? AND status='running'", now(), x.UID, encode(x.Event), x.ID)
 		if err != nil {
 			return err
 		}
@@ -170,7 +189,7 @@ func (x *task) send(method string, p Params, out any) error {
 		}
 		if method == "sendMessage" {
 			_, err = t.Exec("INSERT INTO message_deliveries(job,chat,status,created) VALUES(?,?,'sending',?) ON DUPLICATE KEY UPDATE status='sending'", x.ID, p["chat_id"], now())
-		} else {
+		} else if method != "setMyCommands" {
 			_, err = t.Exec("INSERT INTO moderation_actions VALUES(?,?,?,?,?,'sending',?) ON DUPLICATE KEY UPDATE result='sending'", x.ID, x.Chat, x.UID, x.Actor, method, now())
 		}
 		return err
@@ -178,7 +197,18 @@ func (x *task) send(method string, p Params, out any) error {
 	if err != nil {
 		return err
 	}
-	x.moderated = method != "sendMessage"
+	x.moderated = method != "sendMessage" && method != "setMyCommands"
+	if method == "restrictChatMember" || method == "unbanChatMember" {
+		if err := x.requireCurrentMember(); err != nil {
+			return errConflict
+		}
+	}
+	if err := x.fence(x.ctx, x.db); err != nil {
+		return err
+	}
+	if until, ok := p["until_date"].(int64); ok && unsafeDeadline(until, now()) {
+		return errConflict
+	}
 	return x.api.call(x.ctx, method, p, out)
 }
 func (s *Service) run(ctx context.Context, j Job) error {
@@ -187,7 +217,7 @@ func (s *Service) run(ctx context.Context, j Job) error {
 		return errConflict
 	}
 	// The job may have been claimed before the admin acquired the group lock.
-	if j.ID > 0 && j.Chat < 0 {
+	if j.ID > 0 {
 		var running bool
 		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE id=? AND status='running')", j.ID).Scan(&running); err != nil || !running {
 			return err
@@ -218,7 +248,7 @@ func (x *task) process() error {
 	case "select":
 		return x.choose()
 	case "migrate":
-		return x.move()
+		return nil // Move in the same transaction as task completion.
 	case "cleanup":
 		return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
 	case "plain":
@@ -231,6 +261,9 @@ func (x *task) process() error {
 	}
 	group, err := repository.New(x.db).GroupRules(x.ctx, x.Chat)
 	if errors.Is(err, sql.ErrNoRows) {
+		if x.Kind == "review" {
+			return errConflict
+		}
 		return nil
 	}
 	if err != nil {
@@ -293,6 +326,9 @@ func (x *task) process() error {
 		return err
 	}
 	if x.SID != "" && x.SID != x.m.SID {
+		if x.Kind == "review" {
+			return errConflict
+		}
 		return nil
 	}
 	switch x.Kind {
@@ -307,8 +343,15 @@ func (x *task) process() error {
 	case "mute", "unmute", "del":
 		return x.command()
 	case "expire":
-		if x.m.Manual > now() || x.m.Owned <= 0 || x.m.verifying() || x.m.Phase == "review" {
+		if x.Generation != x.m.Seq || x.m.Manual > now() || x.m.Owned <= 0 || x.m.verifying() || x.m.Phase == "review" {
 			return nil
+		}
+		live, e := x.api.member(x.ctx, x.Chat, x.UID)
+		if e != nil {
+			return e
+		}
+		if live.Status != "member" {
+			return errConflict
 		}
 		x.m.Manual = 0
 		x.m.Owned = -1
@@ -368,8 +411,14 @@ func (x *task) process() error {
 		x.m.Phase = "none"
 		return x.apply()
 	case "review":
+		if err := x.requireCurrentMember(); err != nil {
+			return err
+		}
+		if x.Generation != x.m.Revision || x.Phase != x.m.Phase {
+			return errConflict
+		}
 		if x.m.Phase != "review" && x.m.Phase != "unlocking" && x.m.Phase != "kicking" {
-			return nil
+			return errConflict
 		}
 		live, err := x.api.member(x.ctx, x.Chat, x.UID)
 		if err != nil {
@@ -377,6 +426,9 @@ func (x *task) process() error {
 		}
 		if live.Status != "member" {
 			return errConflict
+		}
+		if err := x.requireCurrentMember(); err != nil {
+			return err
 		}
 		from := x.m.ReviewFrom
 		if x.m.Phase != "review" {
@@ -409,37 +461,35 @@ func (x *task) cleanup() {
 		x.m.Notice = 0
 	}
 }
-func (x *task) move() error {
+func (x *task) move(t *sql.Tx) error {
 	if x.Chat >= 0 || x.Other >= 0 || x.Other == x.Chat {
 		return errConflict
 	}
-	return transact(x.ctx, x.db, func(t *sql.Tx) error {
-		var n int
-		if err := t.QueryRow("SELECT COUNT(*) FROM managed_groups WHERE chat=?", x.Chat).Scan(&n); err != nil || n == 0 {
+	var n int
+	if err := t.QueryRow("SELECT COUNT(*) FROM managed_groups WHERE chat=?", x.Chat).Scan(&n); err != nil || n == 0 {
+		return err
+	}
+	if err := t.QueryRow("SELECT COUNT(*) FROM managed_groups WHERE chat=?", x.Other).Scan(&n); err != nil {
+		return err
+	}
+	if n != 0 {
+		return errConflict
+	}
+	if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
+		return err
+	}
+	for _, table := range []string{"managed_groups", "members", "verification_sessions"} {
+		if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
 			return err
 		}
-		if err := t.QueryRow("SELECT COUNT(*) FROM managed_groups WHERE chat=?", x.Other).Scan(&n); err != nil {
-			return err
-		}
-		if n != 0 {
-			return errConflict
-		}
-		if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
-			return err
-		}
-		for _, table := range []string{"managed_groups", "members", "verification_sessions"} {
-			if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
-				return err
-			}
-		}
-		if _, err := t.Exec("UPDATE bot_chats SET state='migrated' WHERE chat=?", x.Chat); err != nil {
-			return err
-		}
-		if _, err := t.Exec(`UPDATE scheduled_jobs SET chat=?,payload=JSON_SET(payload,'$.Chat',?) WHERE chat=? AND status='wait' AND kind NOT IN('migrate','cleanup')`, x.Other, x.Other, x.Chat); err != nil {
-			return err
-		}
-		return queue(t, Event{Kind: "menu", Chat: x.Other}, now())
-	})
+	}
+	if _, err := t.Exec("UPDATE bot_chats SET state='migrated' WHERE chat=?", x.Chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec(`UPDATE scheduled_jobs SET chat=?,payload=JSON_SET(payload,'$.Chat',?) WHERE chat=? AND status='wait' AND kind NOT IN('migrate','cleanup')`, x.Other, x.Other, x.Chat); err != nil {
+		return err
+	}
+	return queue(t, Event{Kind: "menu", Chat: x.Other}, now())
 }
 func (x *task) menu() error {
 	scope := Params{"type": "chat_administrators", "chat_id": x.Chat}
@@ -450,7 +500,7 @@ func (x *task) menu() error {
 	if x.rules.Mute {
 		cmds = append(cmds, Params{"command": "mute", "description": "限时禁言"}, Params{"command": "unmute", "description": "解除禁言"})
 	}
-	return x.api.call(x.ctx, "setMyCommands", Params{"scope": scope, "commands": cmds}, nil)
+	return x.send("setMyCommands", Params{"scope": scope, "commands": cmds}, nil)
 }
 func (x *task) command() error {
 	del := x.Kind == "del"
@@ -528,6 +578,10 @@ func (x *task) command() error {
 	}
 	return x.apply()
 }
+
+// Reserve time for the bounded HTTP request and clock skew. A one-minute
+// command must still be usable after normal polling latency.
+func unsafeDeadline(until, at int64) bool { return until > 0 && until-at < 50 }
 func owns(m State, r Member) bool {
 	if r.Status == "member" {
 		return m.Owned < 0 || m.Owned > 0 && m.Owned <= now()
@@ -542,7 +596,7 @@ func (x *task) requireCurrentMember() error {
 		return errAwaitDelivery
 	}
 	var changed bool
-	err := x.db.QueryRowContext(x.ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE chat=? AND uid=? AND kind IN('leave','join','external') AND status='wait' AND (CAST(payload->>'$.Date' AS UNSIGNED)>? OR (CAST(payload->>'$.Date' AS UNSIGNED)=? AND CAST(payload->>'$.Seq' AS UNSIGNED)>?)))`, x.Chat, x.UID, x.m.Stamp, x.m.Stamp, x.m.Seq).Scan(&changed)
+	err := x.db.QueryRowContext(x.ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE chat=? AND uid=? AND kind IN('leave','join','external') AND status IN('wait','review') AND (CAST(payload->>'$.Date' AS UNSIGNED)>? OR (CAST(payload->>'$.Date' AS UNSIGNED)=? AND CAST(payload->>'$.Seq' AS UNSIGNED)>?)))`, x.Chat, x.UID, x.m.Stamp, x.m.Stamp, x.m.Seq).Scan(&changed)
 	if err != nil {
 		return err
 	}
@@ -588,7 +642,7 @@ func (x *task) apply() error {
 	} else if x.m.Manual > now() {
 		want = x.m.Manual
 	}
-	if want > 0 && want < now()+35 {
+	if unsafeDeadline(want, now()) || want > 0 && x.m.Owned == 0 && want <= now()+60 {
 		if r.Status == "restricted" && r.Until == 0 {
 			x.add("release", want, "", 0)
 			x.dirty = true
@@ -597,6 +651,7 @@ func (x *task) apply() error {
 		return errConflict
 	}
 	x.dirty = true
+	x.PreviousOwned, x.IntendedUntil, x.Generation = x.m.Owned, want, x.m.Seq
 	x.m.Owned = want
 	if owns(x.m, r) {
 		return nil
@@ -617,14 +672,31 @@ func (x *task) apply() error {
 	for _, key := range strings.Fields("can_add_web_page_previews can_react_to_messages can_edit_tag can_change_info can_invite_users can_pin_messages can_manage_topics") {
 		perms[key] = want < 0
 	}
+	if x.PreviousOwned >= 0 {
+		latest, e := x.api.member(x.ctx, x.Chat, x.UID)
+		if e != nil {
+			return e
+		}
+		if !owns(State{Owned: x.PreviousOwned}, latest) {
+			return errConflict
+		}
+	}
 	if err = x.requireCurrentMember(); err != nil {
 		return err
 	}
 	err = x.send("restrictChatMember", Params{"chat_id": x.Chat, "user_id": x.UID, "until_date": max(0, want), "permissions": perms, "use_independent_chat_permissions": true}, nil)
 	var f Failure
+	if err == nil && want > 0 {
+		after, e := x.api.member(x.ctx, x.Chat, x.UID)
+		if e != nil || !owns(x.m, after) {
+			return errConflict
+		}
+		return nil
+	}
 	if errors.As(err, &f) && f.Code >= 500 {
 		after, e := x.api.member(x.ctx, x.Chat, x.UID)
-		if e == nil && owns(x.m, after) {
+		// A matching restriction cannot identify who applied it after a lost acknowledgement.
+		if want < 0 && e == nil && owns(x.m, after) && x.requireCurrentMember() == nil {
 			return nil
 		}
 	}

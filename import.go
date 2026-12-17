@@ -21,9 +21,12 @@ type Legacy struct {
 
 // The old importer already queued these outcomes. A closed task can have
 // lost its note or been pruned, so never infer its absence from the job list.
+func (v Legacy) coveredByOldImporter() bool {
+	return v.Result == "queued" || v.Result == "working" || v.Result == "needs_admin" ||
+		v.Delivery == "pending" || v.Delivery == "sending" || v.Delivery == "unknown"
+}
 func (v Legacy) needsReview(backfill bool) bool {
-	if v.Result == "queued" || v.Result == "working" || v.Result == "needs_admin" ||
-		v.Delivery == "pending" || v.Delivery == "sending" || v.Delivery == "unknown" {
+	if v.coveredByOldImporter() {
 		return !backfill
 	}
 	return v.Result == "uncertain" || v.Result == "unknown" || v.Delivery == "uncertain"
@@ -68,6 +71,9 @@ func importLegacy(ctx context.Context, db *sql.DB, input io.Reader, commit bool)
 				v.Rules.Max = 10080
 				v.Rules.Default = min(v.Rules.Default, 10080)
 			}
+			if v.Type == "group" && (v.Rules.Mute || v.Rules.Verify) {
+				return fmt.Errorf("unsupported basic group rules: %d", v.Chat)
+			}
 			if v.Chat >= 0 || !v.Rules.valid() || (v.Type != "group" && v.Type != "supergroup") {
 				return errConflict
 			}
@@ -106,8 +112,12 @@ func importLegacy(ctx context.Context, db *sql.DB, input io.Reader, commit bool)
 			}
 			switch phase {
 			case "held", "pending":
-				m.Phase = "held"
-				m.SID = randomID()
+				if r.Verify {
+					m.Phase = "held"
+					m.SID = randomID()
+				} else {
+					m.Phase = "none"
+				}
 			case "passed", "left", "kicked", "none":
 			default:
 				m.Phase = "review"
@@ -164,9 +174,15 @@ func importLegacy(ctx context.Context, db *sql.DB, input io.Reader, commit bool)
 	if count+skip+backfilled == 0 {
 		return errors.New("empty export")
 	}
-	slog.Info("migration", "new", count, "backfilled", backfilled, "review", review, "unchanged", skip, "commit", commit)
-	if !commit {
-		return nil
+	outcome := "dry-run"
+	if commit {
+		if err = t.Commit(); err != nil {
+			return fmt.Errorf("migration commit failed: %w", err)
+		}
+		outcome = "committed"
+	} else if err = t.Rollback(); err != nil {
+		return err
 	}
-	return t.Commit()
+	slog.Info("migration", "new", count, "backfilled", backfilled, "review", review, "unchanged", skip, "outcome", outcome)
+	return nil
 }

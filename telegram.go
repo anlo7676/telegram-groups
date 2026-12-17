@@ -155,6 +155,7 @@ type Update struct {
 type Event struct {
 	Chat, UID, Actor, Seq, Date, Msg, Topic, Other int64
 	Kind, Arg, Name, SID, Phase                    string
+	IntendedUntil, PreviousOwned, FirstWait        int64 `json:",omitempty"`
 	ReplyDate, Generation                          int64
 }
 
