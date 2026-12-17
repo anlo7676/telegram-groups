@@ -15,15 +15,16 @@ import (
 var errConflict = errors.New("权限或执行结果不确定，需人工复核")
 
 type Rules struct {
-	Delete   bool   `json:"delete"`
-	Mute     bool   `json:"mute"`
-	Verify   bool   `json:"verify"`
-	Default  int    `json:"default_minutes"`
-	Max      int    `json:"max_minutes"`
-	Minutes  int    `json:"verify_minutes"`
-	Attempts int    `json:"attempts"`
-	Failure  string `json:"failure"`
-	Cooldown int    `json:"cooldown_minutes"`
+	Delete     bool   `json:"delete"`
+	Mute       bool   `json:"mute"`
+	SelfUnmute bool   `json:"self_unmute"`
+	Verify     bool   `json:"verify"`
+	Default    int    `json:"default_minutes"`
+	Max        int    `json:"max_minutes"`
+	Minutes    int    `json:"verify_minutes"`
+	Attempts   int    `json:"attempts"`
+	Failure    string `json:"failure"`
+	Cooldown   int    `json:"cooldown_minutes"`
 }
 
 func defaults() Rules {
@@ -109,6 +110,7 @@ type task struct {
 	dirty     bool
 	follow    []Event
 	delivery  int64
+	appeal    *appeal
 	moderated bool
 }
 
@@ -139,6 +141,9 @@ func (x *task) finish() error {
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return errConflict
+		}
+		if err := x.saveAppeal(t); err != nil {
+			return err
 		}
 		if x.dirty {
 			if err := x.m.save(t); err != nil {
@@ -232,10 +237,10 @@ func (x *task) process() error {
 	switch x.Kind {
 	case "resolve":
 		e := x.Event
-		err := resolvePrompt(x.db.QueryRowContext(x.ctx, promptSQL, e.UID, e.Msg), &e)
+		err := resolvePrompt(x.db.QueryRowContext(x.ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg), &e)
 		if errors.Is(err, sql.ErrNoRows) {
 			if e.Arg != "" {
-				x.add("plain", 0, "题目已过期，请重新发送 /verify。", 0)
+				x.add("plain", 0, "题目已过期，请重新发送 /verify 或 /unmute。", 0)
 			}
 			return nil
 		}
@@ -245,6 +250,8 @@ func (x *task) process() error {
 		e.Kind = "answer"
 		x.follow = append(x.follow, e)
 		return nil
+	case "choose_unmute":
+		return x.chooseUnmute()
 	case "select":
 		return x.choose()
 	case "migrate":
@@ -255,7 +262,7 @@ func (x *task) process() error {
 		return x.deliver()
 	case "help":
 		if x.Chat > 0 {
-			x.add("plain", 0, "群管理助手 · 发送 /verify 进行入群验证或补验。", 0)
+			x.add("plain", 0, "群管理助手 · 发送 /verify 进行入群验证或补验。发送 /unmute 申请自助解禁。", 0)
 			return nil
 		}
 	}
@@ -280,7 +287,7 @@ func (x *task) process() error {
 		case "join":
 			x.Kind = "seen_join"
 			return nil
-		case "mute", "unmute", "del", "help", "usage":
+		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute":
 			return nil
 		case "menu":
 			if group.ActiveAfter < 0 {
@@ -293,6 +300,9 @@ func (x *task) process() error {
 		return x.menu()
 	case "help":
 		text := "请私聊 @" + x.bot.Username + " 发送 /verify 完成验证。"
+		if x.rules.Mute && x.rules.SelfUnmute {
+			text += "\n被其他管理员禁言后，可私聊发送 /unmute 答题解禁。"
+		}
 		a, err := x.api.member(x.ctx, x.Chat, x.Actor)
 		if err != nil {
 			return err
@@ -324,6 +334,9 @@ func (x *task) process() error {
 	x.m, err = x.state(x.ctx, x.Chat, x.UID)
 	if err != nil {
 		return err
+	}
+	if x.Kind == "ask_unmute" || x.Kind == "self_unmute" || x.Kind == "answer" && strings.HasPrefix(x.SID, "u_") {
+		return x.handleAppeal()
 	}
 	if x.SID != "" && x.SID != x.m.SID {
 		if x.Kind == "review" {
@@ -483,6 +496,9 @@ func (x *task) move(t *sql.Tx) error {
 			return err
 		}
 	}
+	if _, err := t.Exec("DELETE FROM external_mutes WHERE chat=?", x.Chat); err != nil {
+		return err
+	}
 	if _, err := t.Exec("UPDATE bot_chats SET state='migrated' WHERE chat=?", x.Chat); err != nil {
 		return err
 	}
@@ -564,6 +580,9 @@ func (x *task) command() error {
 		x.add("expire", x.m.Manual, "", 0)
 	} else {
 		if x.m.Manual <= now() {
+			if x.DirectUnmute && x.m.canLiftExternal() {
+				return x.liftExternal(nil)
+			}
 			x.dirty = true
 			x.add("plain", 0, "该成员没有本机器人可解除的手动禁言。", 0)
 			return nil
@@ -665,13 +684,7 @@ func (x *task) apply() error {
 			return errConflict
 		}
 	}
-	perms := Params{}
-	for _, key := range strings.Fields("messages audios documents photos videos video_notes voice_notes polls other_messages") {
-		perms["can_send_"+key] = want < 0
-	}
-	for _, key := range strings.Fields("can_add_web_page_previews can_react_to_messages can_edit_tag can_change_info can_invite_users can_pin_messages can_manage_topics") {
-		perms[key] = want < 0
-	}
+	perms := permissions(want < 0)
 	if x.PreviousOwned >= 0 {
 		latest, e := x.api.member(x.ctx, x.Chat, x.UID)
 		if e != nil {

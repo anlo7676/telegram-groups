@@ -1,0 +1,9 @@
+-- +goose Up
+CREATE TABLE external_mutes (
+ chat BIGINT NOT NULL, uid BIGINT NOT NULL, seq BIGINT NOT NULL, until_ts BIGINT NOT NULL,
+ sid VARCHAR(48) NOT NULL, prompt BIGINT NOT NULL DEFAULT 0,
+ question VARCHAR(64) NOT NULL DEFAULT '', deadline BIGINT NOT NULL DEFAULT 0,
+ attempts INT NOT NULL DEFAULT 0, cooldown BIGINT NOT NULL DEFAULT 0,
+ approved BOOLEAN NOT NULL DEFAULT FALSE,
+ PRIMARY KEY(chat,uid), INDEX(uid,prompt), UNIQUE KEY(sid), INDEX(until_ts)
+);

@@ -106,6 +106,7 @@ type Member struct {
 	Until    int64 `json:"until_date"`
 	Delete   bool  `json:"can_delete_messages"`
 	Restrict bool  `json:"can_restrict_members"`
+	CanSend  bool  `json:"can_send_messages"`
 	Other    bool
 }
 
@@ -156,6 +157,7 @@ type Event struct {
 	Chat, UID, Actor, Seq, Date, Msg, Topic, Other int64
 	Kind, Arg, Name, SID, Phase                    string
 	IntendedUntil, PreviousOwned, FirstWait        int64 `json:",omitempty"`
+	ExternalMute, DirectUnmute                     bool  `json:",omitempty"`
 	ReplyDate, Generation                          int64
 }
 
@@ -179,6 +181,10 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 			e.Kind = "leave"
 		case c.From.ID != bot.ID && (c.New.Status == "restricted" || c.Old.Status == "restricted" || c.New.admin()):
 			e.Kind = "external"
+			e.ExternalMute = c.New.muted() && c.From.ID > 0 && c.From.ID != e.UID
+			if e.ExternalMute {
+				e.IntendedUntil = c.New.Until
+			}
 			e.Arg = c.New.Status
 		}
 		return c.Chat, "", e
@@ -212,6 +218,11 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 	if m.Chat.Type == "private" && m.Chat.ID == m.From.ID {
 		e.UID = e.Actor
 		switch {
+		case cmd == "/unmute" && len(words) == 1:
+			e.Kind = "choose_unmute"
+		case cmd == "/start" && len(words) == 2 && strings.HasPrefix(words[1], "u_") && len(words[1]) == 34:
+			e.Kind = "choose_unmute"
+			e.SID = words[1]
 		case cmd == "/verify":
 			e.Kind = "select"
 		case cmd == "/start" && len(words) == 2 && strings.HasPrefix(words[1], "verify_") && len(words[1]) <= 64:
@@ -241,6 +252,7 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 				break
 			}
 			e.Kind = cmd[1:]
+			e.DirectUnmute = cmd == "/unmute" && !r.From.Bot && r.ID > 0
 			e.Msg = r.ID
 			e.ReplyDate = r.Date
 			e.UID = r.From.ID

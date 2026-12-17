@@ -131,7 +131,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -729,7 +729,7 @@ func TestMySQL(t *testing.T) {
 		site, e := fs.Sub(assets, "web/dist")
 		must(t, e)
 		exec("INSERT INTO members(chat,uid,phase,review_from) VALUES(-704,810,'review','none')")
- s.local = true
+		s.local = true
 		server := httptest.NewServer(s.routes(site))
 		defer server.Close()
 		cmd := process.Command("node", "web/tests/browser.cjs", server.URL)
@@ -745,6 +745,112 @@ func TestMySQL(t *testing.T) {
 	t.Run("failed_deliveries_and_legacy", func(t *testing.T) { testEdgeCases(t, db) })
 	t.Run("transition_safety", func(t *testing.T) { testTransitionSafety(t, db) })
 	t.Run("legacy_backfill", func(t *testing.T) { testImportBackfill(t, db) })
+	t.Run("external_unmute", func(t *testing.T) {
+		s.last.Store(now())
+		const group = -9090
+		cfg := defaults()
+		cfg.Mute = true
+		cfg.Attempts = 2
+		cfg.Failure = "kick"
+		exec("INSERT INTO bot_chats(chat,title,kind) VALUES(?,'解禁测试','supergroup')", group)
+		exec("INSERT INTO managed_groups(chat,rules) VALUES(?,?)", group, encode(cfg))
+		setMute := func(id, until int64) {
+			mu.Lock()
+			remote = Member{User: User{ID: 22}, Status: "restricted", Present: true, Until: until}
+			next := remote
+			mu.Unlock()
+			ingest(Update{ID: id, Change: &Change{Chat: Chat{ID: group, Type: "supergroup", Title: "解禁测试"}, Date: now(), From: User{ID: 12}, Old: Member{Status: "member", User: User{ID: 22}}, New: next}})
+		}
+		changed := func() int { mu.Lock(); defer mu.Unlock(); return calls["/restrictChatMember"] }
+		admin := func(id, actor int64) {
+			u := command(id, "/unmute", actor)
+			u.Message.Chat.ID = group
+			ingest(u)
+		}
+		before := changed()
+		setMute(91001, 0)
+		// A task queued by an older build has no explicit direct-reply evidence.
+		must(t, transact(ctx, db, func(tx *sql.Tx) error {
+			return queue(tx, Event{Kind: "unmute", Chat: group, UID: 22, Actor: 11, Seq: 91002, Date: now()}, now())
+		}))
+		drain()
+		if count("SELECT COUNT(*) FROM external_mutes WHERE chat=-9090") != 1 {
+			t.Fatal("legacy unmute invalidated current mute")
+		}
+		admin(91002, 33)
+		ingest(msgUpdate(91003, "/unmute", 0))
+		if changed() != before || count("SELECT COUNT(*) FROM external_mutes WHERE chat=-9090 AND prompt>0") != 0 {
+			t.Fatal("unprivileged or disabled unmute")
+		}
+		admin(91004, 11)
+		if changed() != before+1 || count("SELECT COUNT(*) FROM external_mutes WHERE chat=-9090") != 0 {
+			t.Fatal("admin unmute failed")
+		}
+		cfg.SelfUnmute = true
+		exec("UPDATE managed_groups SET rules=? WHERE chat=?", encode(cfg), group)
+		setMute(91005, now()+3600)
+		ask := func(id int64) (int64, string) {
+			t.Helper()
+			ingest(msgUpdate(id, "/unmute", 0))
+			var q string
+			var msg int64
+			must(t, db.QueryRow("SELECT prompt,question FROM external_mutes WHERE chat=? AND uid=22", group).Scan(&msg, &q))
+			var l, r int
+			if _, err := fmt.Sscanf(q, "%d + %d", &l, &r); err != nil || msg == 0 {
+				t.Fatal("missing challenge", err, msg)
+			}
+			return msg, fmt.Sprint(l + r)
+		}
+		prompt, _ := ask(91006)
+		ingest(msgUpdate(91007, "-1", prompt))
+		ingest(msgUpdate(91008, "-1", prompt))
+		if changed() != before+1 || count("SELECT COUNT(*) FROM external_mutes WHERE chat=-9090 AND prompt=0 AND cooldown>UNIX_TIMESTAMP()") != 1 {
+			t.Fatal("attempt limit")
+		}
+		ingest(msgUpdate(91009, "/unmute", 0))
+		if count("SELECT COUNT(*) FROM external_mutes WHERE chat=-9090 AND prompt>0") != 0 {
+			t.Fatal("cooldown bypass")
+		}
+		setMute(91010, 0)
+		prompt, answer := ask(91011)
+		setMute(91012, 0)
+		ingest(msgUpdate(91013, answer, prompt))
+		if changed() != before+1 {
+			t.Fatal("old answer lifted new restriction")
+		}
+		prompt, answer = ask(91014)
+		fake := msgUpdate(91015, answer, prompt)
+		fake.Message.Chat.ID = 33
+		fake.Message.From.ID = 33
+		ingest(fake)
+		if changed() != before+1 {
+			t.Fatal("another member's reply was accepted")
+		}
+		ingest(msgUpdate(91016, answer, prompt), msgUpdate(91017, answer, prompt))
+		if changed() != before+2 || count("SELECT COUNT(*) FROM moderation_actions WHERE chat=-9090 AND actor=22 AND result='done'") != 1 {
+			t.Fatal("expected exactly one self unmute")
+		}
+		m, e := s.state(ctx, group, 22)
+		must(t, e)
+		if m.Phase != "none" || m.Owned != -1 {
+			t.Fatal("self unmute altered verification state")
+		}
+		setMute(91018, 0)
+		prompt, answer = ask(91019)
+		exec("UPDATE external_mutes SET deadline=? WHERE chat=?", now()-5, group)
+		ingest(msgUpdate(91020, answer, prompt))
+		if changed() != before+2 {
+			t.Fatal("expired challenge accepted")
+		}
+		prompt, answer = ask(91021)
+		cfg.SelfUnmute = false
+		exec("UPDATE managed_groups SET rules=? WHERE chat=?", encode(cfg), group)
+		ingest(msgUpdate(91022, answer, prompt))
+		if changed() != before+2 {
+			t.Fatal("disabled group accepted answer")
+		}
+	})
+
 }
 func testExport(t *testing.T, db *sql.DB) {
 	ctx := context.Background()

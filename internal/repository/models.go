@@ -47,6 +47,20 @@ type DailyMetric struct {
 	Amount    int64
 }
 
+type ExternalMute struct {
+	Chat     int64
+	Uid      int64
+	Seq      int64
+	UntilTs  int64
+	Sid      string
+	Prompt   int64
+	Question string
+	Deadline int64
+	Attempts int32
+	Cooldown int64
+	Approved bool
+}
+
 type ManagedGroup struct {
 	Chat        int64
 	Rules       json.RawMessage

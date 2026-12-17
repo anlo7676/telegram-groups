@@ -281,7 +281,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 		var offline bool
 		var reviewID int64
 		if action == "save" {
-			if p.Chat >= 0 || !p.Rules.valid() {
+			if p.Chat >= 0 || !p.Rules.valid() || p.Rules.SelfUnmute && !p.Rules.Mute {
 				http.Error(w, "配置超出范围或群 ID 无效", 400)
 				return
 			}
@@ -325,6 +325,11 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					return err
 				}
 			case "save":
+				if !p.Rules.SelfUnmute || !p.Rules.Mute {
+					if _, err := t.Exec("UPDATE external_mutes SET prompt=0,question='',deadline=0,approved=FALSE WHERE chat=?", p.Chat); err != nil {
+						return err
+					}
+				}
 				var pending int
 				if p.Rules.Verify {
 					var cancelling bool

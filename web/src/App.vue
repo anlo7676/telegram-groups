@@ -87,6 +87,9 @@ const labels: Row = {
   welcome: "欢迎消息",
   mute: "禁言",
   unmute: "解除禁言",
+  self_unmute: "自助解禁",
+  choose_unmute: "选择解禁群组",
+  ask_unmute: "自助解禁出题",
   del: "删帖",
   menu: "命令菜单",
   external: "外部权限变化",
@@ -208,6 +211,11 @@ function edit(row: Row) {
 }
 function save() {
   run(async () => {
+    if (rule.value.self_unmute && !target.value.rules?.self_unmute)
+      await ElMessageBox.confirm(
+        "开启后，被其他管理员禁言的成员答题通过即可恢复群组默认权限，其他个人限制也会解除。确认开启？",
+        "允许成员自助解禁",
+      );
     if (!rule.value.verify && (target.value.rules?.verify || target.value.pending > 0))
       await ElMessageBox.confirm(
         `将取消本群 ${target.value.pending} 个待验证会话，在线时会核对后解除验证限制。手动禁言仍然有效。`,
@@ -452,7 +460,7 @@ onMounted(async () => {
           <el-table-column v-if="tab === 'groups'" label="规则" min-width="170"
             ><template #default="{ row }">{{
               row.rules
-                ? ["verify", "mute", "delete"]
+                ? ["verify", "mute", "self_unmute", "delete"]
                     .filter((k) => row.rules[k])
                     .map(
                       (k) =>
@@ -460,6 +468,7 @@ onMounted(async () => {
                           ({
                             verify: "验证",
                             mute: "禁言",
+                            self_unmute: "自助解禁",
                             delete: "删帖",
                           }) as Row
                         )[k],
@@ -523,8 +532,12 @@ onMounted(async () => {
           ><el-switch v-model="rule.delete"
         /></el-form-item>
         <el-form-item label="手动禁言"
-          ><el-switch v-model="rule.mute"
+          ><el-switch v-model="rule.mute" @change="!rule.mute && (rule.self_unmute = false)"
         /></el-form-item>
+        <el-form-item label="允许自助解禁">
+          <el-switch v-model="rule.self_unmute" :disabled="!rule.mute" />
+          <small>被其他管理员禁言的成员可私聊 /unmute 答题解禁。通过后恢复群组默认权限，答错不会移出群组。</small>
+        </el-form-item>
         <el-form-item label="默认禁言（分钟）"
           ><el-input-number
             v-model="rule.default_minutes"

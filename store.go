@@ -99,7 +99,7 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 				continue
 			}
 			if e.Kind == "answer" {
-				err := resolvePrompt(t.QueryRowContext(ctx, promptSQL, e.UID, e.Msg), &e)
+				err := resolvePrompt(t.QueryRowContext(ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg), &e)
 				if errors.Is(err, sql.ErrNoRows) {
 					// The user may answer between sendMessage and committing its message ID.
 					e.Kind = "resolve"
@@ -121,7 +121,7 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 	})
 }
 
-const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0"
+const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0 UNION ALL SELECT chat,sid FROM external_mutes WHERE uid=? AND prompt=? AND prompt>0"
 
 func resolvePrompt(row *sql.Row, e *Event) error { return row.Scan(&e.Chat, &e.SID) }
 
@@ -270,7 +270,7 @@ func (s *Service) flagReview(ctx context.Context, j Job) error {
 	return transact(ctx, s.db, func(t *sql.Tx) error { return flagReviewTx(ctx, t, j) })
 }
 
-const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','expire','external','leave')"
+const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave')"
 
 func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	var status string
@@ -285,11 +285,11 @@ func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 		return err
 	}
 	switch j.Kind {
-	case "join", "ask", "cancel", "unlock", "kick", "timeout", "release", "mute", "unmute", "expire", "external", "leave":
+	case "join", "ask", "cancel", "unlock", "kick", "timeout", "release", "mute", "unmute", "self_unmute", "expire", "external", "leave":
 	default:
 		return nil
 	}
-	if j.Kind == "mute" || j.Kind == "unmute" {
+	if j.Kind == "mute" || j.Kind == "unmute" || j.Kind == "self_unmute" {
 		var target int64
 		err := t.QueryRow("SELECT uid FROM moderation_actions WHERE job=? AND result='unknown' AND action='restrictChatMember'", j.ID).Scan(&target)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -317,7 +317,7 @@ func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 			return nil
 		}
 		m = State{Chat: j.Chat, UID: j.UID, Name: j.Name, Phase: "pending", Owned: -1, Stamp: j.Date, Seq: j.Seq}
-	} else if j.Kind == "mute" || j.Kind == "unmute" {
+	} else if j.Kind == "mute" || j.Kind == "unmute" || j.Kind == "self_unmute" {
 		if m.Phase == "review" || (j.Generation != 0 && j.Generation != m.Seq) || j.Date < m.Stamp || j.Date < m.CommandDate || j.Date == m.CommandDate && j.Seq <= m.CommandSeq {
 			return nil
 		}
@@ -391,7 +391,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {
