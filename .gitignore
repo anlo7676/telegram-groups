@@ -1,0 +1,47 @@
+# Local settings and credentials
+.env
+.env.*
+!/.env.example
+.npmrc
+.netrc
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials*.json
+secrets/
+secrets.*
+*.local
+
+# Local verification
+*_test.go
+tests/
+test/
+*.test.*
+*.spec.*
+coverage/
+coverage.out
+playwright-report/
+test-results/
+
+# Dependencies and build outputs
+.tools/
+node_modules/
+web/dist/
+*.exe
+/server
+bin/
+
+# Logs, data and exports
+*.tar
+*.tgz
+*.zip
+*.jsonl
+*.dump
+*.bak
+*.sql.gz
+*.sqlite*
+*.log

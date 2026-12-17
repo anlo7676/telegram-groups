@@ -1,0 +1,18 @@
+{
+  "name": "telegram-groups-admin",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vue-tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "element-plus": "^2.10.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.0.0",
+    "typescript": "^5.9.0",
+    "vite": "^7.2.0",
+    "vue-tsc": "^3.1.0"
+  }
+}

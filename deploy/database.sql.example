@@ -1,0 +1,6 @@
+-- Replace placeholders with unique generated secrets and restrict account hosts to the application network.
+CREATE DATABASE tg_groups CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci;
+CREATE USER 'tg_groups_app'@'<application-host>' IDENTIFIED BY '<runtime-password>' WITH MAX_USER_CONNECTIONS 10;
+CREATE USER 'tg_groups_migrator'@'<migration-host>' IDENTIFIED BY '<migration-password>';
+GRANT SELECT,INSERT,UPDATE,DELETE ON `tg\_groups`.* TO 'tg_groups_app'@'<application-host>';
+GRANT SELECT,INSERT,UPDATE,DELETE,CREATE,ALTER,INDEX,REFERENCES ON `tg\_groups`.* TO 'tg_groups_migrator'@'<migration-host>';

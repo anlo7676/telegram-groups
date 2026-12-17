@@ -1,0 +1,664 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from "vue";
+import { ElMessage, ElMessageBox } from "element-plus";
+type Row = Record<string, any>;
+const pages: Record<string, string> = {
+  overview: "数据概览",
+  groups: "群组管理",
+  members: "成员管理",
+  jobs: "任务队列",
+  actions: "群管操作",
+  deliveries: "消息投递",
+  legacy: "历史群管",
+  audit: "后台审计",
+  admins: "系统设置",
+};
+const titles: Record<string, string> = {
+  chat: "群 ID",
+  uid: "成员 ID",
+  name: "成员",
+  title: "群名称",
+  kind: "类型",
+  state: "状态",
+  phase: "成员状态",
+  review_from: "复核前状态",
+  pending: "待验证人数",
+  manual_until: "手动禁言至",
+  stamp: "成员变动",
+  job: "任务",
+  msg: "消息",
+  status: "处理状态",
+  attempts: "重试",
+  note: "备注",
+  due: "计划时间",
+  actor: "操作人",
+  action: "事件",
+  result: "结果",
+  delivery: "消息投递",
+  created: "记录时间",
+  username: "管理员",
+  otp: "二次验证",
+  managed: "已管理群组",
+  review: "待复核成员",
+  waiting: "等待验证",
+  muted: "手动禁言中",
+  failed: "需核对任务",
+  queued: "到期待处理",
+  queue_lag: "最长等待（秒）",
+  passed: "已通过验证",
+  today_join: "今日入群",
+  today_pass: "今日通过",
+  today_fail: "今日未通过",
+  api_errors: "今日 API 异常",
+  id: "编号",
+  source_id: "历史编号",
+};
+const labels: Row = {
+  unlocking: "等待解禁",
+  kicking: "等待移出",
+  pending: "待验证",
+  held: "待补验",
+  review: "需人工复核",
+  passed: "验证通过",
+  left: "已离群",
+  none: "普通成员",
+  kicked: "已移出",
+  wait: "等待执行",
+  running: "执行中",
+  sending: "发送中",
+  done: "已完成",
+  sent: "已送达",
+  denied: "已拒绝",
+  unknown: "结果未知",
+  uncertain: "结果待核实",
+  disable_offline: "离线停用",
+  seen: "已发现",
+  member: "普通成员",
+  administrator: "管理员",
+  supergroup: "超级群",
+  group: "普通群",
+  notice: "入群提示",
+  prompt: "发送题目",
+  timeout: "验证超时",
+  join: "新成员",
+  answer: "答题",
+  cleanup: "消息清理",
+  welcome: "欢迎消息",
+  mute: "禁言",
+  unmute: "解除禁言",
+  del: "删帖",
+  menu: "命令菜单",
+  external: "外部权限变化",
+};
+const login = reactive({ user: "", pass: "", code: "" });
+const session = ref<Row>({}),
+  busy = ref(false),
+  tab = ref("overview"),
+  page = ref(1),
+  modal = ref(false);
+const target = ref<Row>({}),
+  rule = ref<Row>({}),
+  search = ref("");
+const rows = computed<Row[]>(() => session.value.items || []);
+const shown = computed(() =>
+  rows.value.filter((r) =>
+    JSON.stringify(r).toLowerCase().includes(search.value.toLowerCase()),
+  ),
+);
+const fields = computed(() =>
+  Object.keys(rows.value[0] || {}).filter((k) => k !== "rules"),
+);
+const metrics = computed(() => Object.entries(rows.value[0] || {}));
+const fmt = (key: string, value: any) =>
+  key === "delivery" && value === "pending" ? "待投递" :
+  ["due", "stamp", "manual_until", "created"].includes(key)
+    ? value
+      ? new Date(Number(value) * 1000).toLocaleString()
+      : "—"
+    : ["kind", "action", "result", "delivery", "status", "phase", "review_from", "state"].includes(key)
+      ? (labels[value] ?? value)
+      : value;
+async function api(path: string, data?: Row) {
+  const res = await fetch("/api/" + path, {
+    method: data ? "POST" : "GET",
+    headers: {
+      "Content-Type": "application/json",
+      "X-CSRF-Token": session.value.csrf || "",
+    },
+    body: data ? JSON.stringify(data) : undefined,
+  });
+  if (res.status === 401) session.value = {};
+  if (res.status === 412 && path === "save") return { confirmOffline: true };
+  if (!res.ok) throw Error(await res.text());
+  return res.json();
+}
+async function run(fn: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await fn();
+  } catch (err) {
+    if (err instanceof Error) ElMessage.error(err.message);
+  } finally {
+    busy.value = false;
+  }
+}
+async function load(name = tab.value, n = page.value) {
+  const data = await api(name + "?page=" + n);
+  session.value = data;
+  tab.value = name;
+  page.value = n;
+  search.value = "";
+}
+function saveOptions() {
+  run(async () => {
+    await ElMessageBox.confirm(
+      "缩短保留时间后，下一次清理将移除超过期限的记录。确认保存？",
+      "日志与安全设置",
+    );
+    await api("settings", { settings: session.value.settings });
+    await load();
+    ElMessage.success("设置已更新");
+  });
+}
+function signIn() {
+  run(async () => {
+    await api("login", login);
+    login.pass = "";
+    login.code = "";
+    await load("overview", 1);
+  });
+}
+function addGroup() {
+  run(async () => {
+    const { value } = await ElMessageBox.prompt("请输入完整的负数群 ID", "按 ID 配置群组", {
+      inputPattern: /^-[1-9]\d{0,15}$/, inputErrorMessage: "请输入有效的群 ID",
+    });
+    const chat = Number(value);
+    if (!Number.isSafeInteger(chat)) throw Error("群 ID 超出有效范围");
+    const info = await api("inspect", { chat });
+    edit({ ...info, chat });
+  });
+}
+function edit(row: Row) {
+  target.value = row;
+  rule.value = { ...(row.rules || session.value.defaults) };
+  modal.value = true;
+}
+function save() {
+  run(async () => {
+    if (!rule.value.verify && (target.value.rules?.verify || target.value.pending > 0))
+      await ElMessageBox.confirm(
+        `将取消本群 ${target.value.pending} 个待验证会话，在线时会核对后解除验证限制。手动禁言仍然有效。`,
+        "关闭验证",
+      );
+    const payload = { chat: target.value.chat, rules: { ...rule.value }, confirmPending: Number(target.value.pending || 0) };
+    let result = await api("save", payload);
+    if (result?.confirmOffline) {
+      await ElMessageBox.confirm(
+        "机器人已离群或无法访问该群。离线停用会取消未执行的群管操作，并将待验证和待解禁成员转为人工复核，不会修改 Telegram 权限。确定继续？",
+        "确认离线停用",
+      );
+      result = await api("save", { ...payload, confirmOffline: true });
+    }
+    modal.value = false;
+    await load();
+    if (result?.offline) {
+      ElMessage.warning("已离线关闭群规则。未修改 Telegram 权限，请人工核对待复核成员。");
+    } else {
+      ElMessage.success("群规则已保存");
+    }
+  });
+}
+function inspect(row: Row) {
+  run(async () => {
+    const m = await api("inspect", { chat: row.chat });
+    await ElMessageBox.alert(
+      [
+        m.title,
+        labels[m.status] || m.status,
+        "删帖 " + (m.delete ? "已授权" : "无权限"),
+        "限制成员 " + (m.restrict ? "已授权" : "无权限"),
+      ].join(" · "),
+      "实时权限",
+    );
+  });
+}
+function review(row: Row) {
+  run(async () => {
+    const member = tab.value === "members";
+    await ElMessageBox.confirm(
+      member
+        ? "仅当成员已恢复普通权限才结束复核。已通过的成员保留通过状态，仍需验证的成员转为待补验。"
+        : "确认已在 Telegram 核实结果？关闭后不会重放操作。",
+      "人工核对",
+    );
+    await api(member ? "review" : "close", {
+      chat: row.chat,
+      uid: row.uid,
+      id: row.id,
+    });
+    await load();
+    ElMessage.success(member ? "已安排核对" : "已关闭记录");
+  });
+}
+onMounted(async () => {
+  try {
+    await load();
+  } catch (e) {
+    if (session.value.user) ElMessage.error(String(e));
+  }
+});
+</script>
+<template>
+  <div v-if="!session.user" class="signin">
+    <el-card class="box" shadow="never"
+      ><b>TELEGRAM GROUPS</b>
+      <h1>登录群管理后台</h1>
+      <el-form label-position="top" @submit.prevent="signIn"
+        ><el-form-item label="管理员账号"
+          ><el-input v-model.trim="login.user" autocomplete="username"
+        /></el-form-item>
+        <el-form-item label="密码"
+          ><el-input
+            v-model="login.pass"
+            type="password"
+            autocomplete="current-password"
+            show-password
+        /></el-form-item>
+        <el-form-item label="动态验证码（如已启用）"
+          ><el-input
+            v-model.trim="login.code"
+            maxlength="6"
+            autocomplete="one-time-code"
+        /></el-form-item>
+        <el-button
+          native-type="submit"
+          :loading="busy"
+          type="primary"
+          style="width: 100%"
+          >登录</el-button
+        ></el-form
+      ></el-card
+    >
+  </div>
+  <div v-else class="layout">
+    <aside>
+      <strong>Telegram Groups</strong>
+      <nav>
+        <button
+          v-for="(label, key) in pages"
+          :key="key"
+          :class="{ active: tab === key }"
+          @click="run(() => load(key, 1))"
+        >
+          {{ label }}
+        </button>
+      </nav>
+    </aside>
+    <main>
+      <header>
+        <div>
+          <small>@{{ session.bot }} · {{ session.user }}</small>
+          <h2>{{ pages[tab] }}</h2>
+        </div>
+        <div>
+          <el-button :loading="busy" @click="run(() => load())">刷新</el-button
+          ><el-button
+            @click="
+              run(async () => {
+                await api('logout', {});
+                session = {};
+              })
+            "
+            >退出</el-button
+          >
+        </div>
+      </header>
+      <el-alert
+        v-if="session.observe"
+        title="观察模式 · 只记录群目录、成员变化和接收进度，不执行管理操作。切换前需核对观察期间的成员变化。"
+        type="warning"
+        :closable="false"
+      />
+      <template v-if="tab === 'overview'">
+        <section>
+          <article v-for="[key, val] in metrics" :key="key">
+            <small>{{ titles[key] }}</small>
+            <h1>{{ val }}</h1>
+          </article>
+        </section>
+        <el-card shadow="never"
+          ><el-tag
+            :type="
+              session.poll * 1000 > Date.now() - 90000 ? 'success' : 'danger'
+            "
+            >{{
+              session.poll * 1000 > Date.now() - 90000 ? "轮询正常" : "等待轮询"
+            }}</el-tag
+          >
+          最近接收检查 {{ fmt("created", session.poll) }} · MySQL 使用中
+          {{ session.connections }} / 10</el-card
+        >
+      </template>
+      <template v-else>
+        <el-card v-if="tab === 'admins'" shadow="never"
+          ><h3>机器人与访问控制</h3>
+          <p>
+            当前机器人 @{{ session.bot }} ·
+            {{ session.observe ? "只读观察" : "执行群管" }} · 人工审批入群
+          </p>
+          <p>
+            通过服务环境变量更换凭据或调整运行模式。使用本机 admin
+            命令创建管理员及启用动态验证码。新会话按下方设置过期。
+          </p>
+          <el-form label-width="182px" label-position="left"
+            ><el-form-item label="登录会话（小时）"
+              ><el-input-number
+                v-model="session.settings.sessionHours"
+                :min="1"
+                :max="24" /></el-form-item
+            ><el-form-item label="操作与投递日志（天）"
+              ><el-input-number
+                v-model="session.settings.logDays"
+                :min="7"
+                :max="365" /></el-form-item
+            ><el-form-item label="后台审计日志（天）"
+              ><el-input-number
+                v-model="session.settings.auditDays"
+                :min="30"
+                :max="730" /></el-form-item
+            ><el-button
+              type="primary"
+              @click="saveOptions"
+              :disabled="session.observe"
+              >保存系统设置</el-button
+            ></el-form
+          ></el-card
+        >
+        <div class="bar">
+          <el-button v-if="tab === 'groups'" type="primary" :disabled="session.observe" @click="addGroup">按 ID 配置</el-button>
+          <el-input
+            v-model="search"
+            placeholder="筛选本页 ID、名称或状态"
+            clearable
+            style="max-width: 280px"
+          /><small>第 {{ page }} 页</small>
+        </div>
+        <el-table :data="shown" empty-text="暂无记录" stripe>
+          <el-table-column
+            v-for="field in fields"
+            :key="field"
+            :label="titles[field] || field"
+            :min-width="
+              [
+                'uid',
+                'chat',
+                'stamp',
+                'created',
+                'due',
+                'manual_until',
+                'note',
+              ].includes(field)
+                ? 166
+                : 106
+            "
+          >
+            <template #default="{ row }">{{
+              fmt(field, row[field])
+            }}</template></el-table-column
+          >
+          <el-table-column v-if="tab === 'groups'" label="规则" min-width="170"
+            ><template #default="{ row }">{{
+              row.rules
+                ? ["verify", "mute", "delete"]
+                    .filter((k) => row.rules[k])
+                    .map(
+                      (k) =>
+                        (
+                          ({
+                            verify: "验证",
+                            mute: "禁言",
+                            delete: "删帖",
+                          }) as Row
+                        )[k],
+                    )
+                    .join(" · ") || "均已关闭"
+                : "未配置"
+            }}</template></el-table-column
+          >
+          <el-table-column
+            v-if="['groups', 'members', 'jobs'].includes(tab)"
+            label="操作"
+            fixed="right"
+            min-width="146"
+          >
+            <template #default="{ row }"
+              ><template v-if="tab === 'groups'"
+                ><el-button link type="primary" @click="inspect(row)"
+                  >权限检查</el-button
+                ><el-button
+                  link
+                  type="primary"
+                  :disabled="session.observe"
+                  @click="edit(row)"
+                  >配置</el-button
+                ></template
+              >
+              <el-button
+                v-else-if="
+                  ['review', 'unlocking', 'kicking'].includes(row.phase) ||
+                  row.status === 'review'
+                "
+                type="primary"
+                link
+                :disabled="session.observe"
+                @click="review(row)"
+                >{{ tab === "members" ? "重新核对" : "确认已处理" }}</el-button
+              ></template
+            >
+          </el-table-column></el-table
+        >
+        <footer>
+          <el-button
+            :disabled="page === 1"
+            @click="run(() => load(tab, page - 1))"
+            >上一页</el-button
+          ><el-button
+            :disabled="rows.length < 50"
+            @click="run(() => load(tab, page + 1))"
+            >下一页</el-button
+          >
+        </footer>
+      </template>
+    </main>
+    <el-dialog
+      v-model="modal"
+      :title="target.title + ' · 群规则'"
+      width="min(92vw,490px)"
+    >
+      <el-form label-width="150px" label-position="left">
+        <el-form-item label="允许管理员删帖"
+          ><el-switch v-model="rule.delete"
+        /></el-form-item>
+        <el-form-item label="手动禁言"
+          ><el-switch v-model="rule.mute"
+        /></el-form-item>
+        <el-form-item label="默认禁言（分钟）"
+          ><el-input-number
+            v-model="rule.default_minutes"
+            :min="1"
+            :max="rule.max_minutes"
+        /></el-form-item>
+        <el-form-item label="禁言上限（分钟）"
+          ><el-input-number v-model="rule.max_minutes" :min="1" :max="10080"
+        /></el-form-item>
+        <el-form-item label="入群验证"
+          ><el-switch v-model="rule.verify"
+        /></el-form-item>
+        <el-form-item label="验证时间（分钟）"
+          ><el-input-number v-model="rule.verify_minutes" :min="1" :max="1440"
+        /></el-form-item>
+        <el-form-item label="答题次数"
+          ><el-input-number v-model="rule.attempts" :min="1" :max="20"
+        /></el-form-item>
+        <el-form-item label="冷却（分钟）"
+          ><el-input-number
+            v-model="rule.cooldown_minutes"
+            :min="0"
+            :max="1440"
+        /></el-form-item>
+        <el-form-item label="失败处理"
+          ><el-radio-group v-model="rule.failure"
+            ><el-radio-button value="hold">保持禁言</el-radio-button
+            ><el-radio-button value="kick"
+              >移出群组</el-radio-button
+            ></el-radio-group
+          ></el-form-item
+        > </el-form
+      ><template #footer
+        ><el-button @click="modal = false">取消</el-button
+        ><el-button type="primary" :loading="busy" @click="save"
+          >保存规则</el-button
+        ></template
+      ></el-dialog
+    >
+  </div>
+</template>
+<style>
+:root {
+  font:
+    15px/1.55 system-ui,
+    "Microsoft YaHei",
+    sans-serif;
+  color: #162a43;
+  background: #f3f6fa;
+  --el-color-primary: #176b91;
+}
+.signin,
+.layout {
+  min-height: 100vh;
+  display: grid;
+}
+.signin {
+  place-items: center;
+  background: linear-gradient(135deg, #0b293e, #16737c);
+}
+.box {
+  width: min(90vw, 390px);
+  padding: 18px;
+  border-radius: 16px;
+}
+.box b {
+  color: #147a80;
+  letter-spacing: 2px;
+  font-size: 12px;
+}
+.box h1 {
+  font-size: 24px;
+  margin: 8px 0 28px;
+}
+.layout {
+  grid-template-columns: 216px minmax(0, 1fr);
+}
+aside {
+  background: #102b40;
+  color: white;
+  padding: 26px 14px;
+}
+strong {
+  display: block;
+  font-size: 18px;
+  padding: 5px 12px 28px;
+}
+nav {
+  display: grid;
+  gap: 6px;
+}
+nav button {
+  border: none;
+  background: none;
+  text-align: left;
+  cursor: pointer;
+  padding: 13px 16px;
+  border-radius: 8px;
+  color: #bed4df;
+  font-size: 15px;
+}
+nav button:hover,
+.active {
+  background: #19556b;
+  color: white;
+}
+main {
+  padding: 32px 4%;
+  min-width: 0;
+}
+header,
+.bar,
+footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin: 18px 0;
+}
+header {
+  margin-top: 0;
+}
+small {
+  color: #607991;
+  font-size: 14px;
+}
+h1,
+h2 {
+  margin: 5px 0;
+}
+section {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(174px, 1fr));
+  gap: 16px;
+  margin: 22px 0;
+}
+article {
+  background: white;
+  padding: 22px;
+  border: 1px solid #e1eaf1;
+  border-radius: 10px;
+}
+footer {
+  justify-content: end;
+}
+.el-card {
+  border-radius: 10px;
+}
+@media (max-width: 800px) {
+  .layout {
+    display: block;
+  }
+  aside {
+    padding: 10px;
+  }
+  strong {
+    padding: 4px 10px;
+  }
+  nav {
+    display: flex;
+    overflow: auto;
+  }
+  nav button {
+    flex: none;
+    padding: 9px;
+  }
+  main {
+    padding: 18px 12px;
+  }
+  section {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+  }
+  article {
+    padding: 14px;
+  }
+}
+</style>

@@ -1,0 +1,632 @@
+package groups
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"telegram-groups/internal/repository"
+)
+
+var errConflict = errors.New("权限或执行结果不确定，需人工复核")
+
+type Rules struct {
+	Delete   bool   `json:"delete"`
+	Mute     bool   `json:"mute"`
+	Verify   bool   `json:"verify"`
+	Default  int    `json:"default_minutes"`
+	Max      int    `json:"max_minutes"`
+	Minutes  int    `json:"verify_minutes"`
+	Attempts int    `json:"attempts"`
+	Failure  string `json:"failure"`
+	Cooldown int    `json:"cooldown_minutes"`
+}
+
+func defaults() Rules {
+	return Rules{Default: 10, Max: 10080, Minutes: 5, Attempts: 3, Failure: "hold", Cooldown: 1}
+}
+func (r Rules) valid() bool {
+	return r.Default > 0 && r.Default <= r.Max && r.Max <= 10080 && r.Minutes > 0 && r.Minutes <= 1440 && r.Attempts > 0 && r.Attempts <= 20 && (r.Failure == "hold" || r.Failure == "kick") && r.Cooldown >= 0 && r.Cooldown <= 1440
+}
+
+type State struct {
+	Chat, UID, Manual, Owned, Receipt, Stamp, Seq int64
+	Phase, SID, Name, ReviewFrom                  string
+	CommandDate, CommandSeq                       int64
+	Policy                                        Rules
+	Deadline, Cooldown, Prompt, Notice            int64
+	Attempts                                      int
+	Question                                      string
+}
+
+func (m State) verifying() bool {
+	return m.Phase == "pending" || m.Phase == "held" || m.Phase == "unlocking" || m.Phase == "kicking"
+}
+func (s *Service) state(ctx context.Context, chat, uid int64) (State, error) {
+	m := State{Chat: chat, UID: uid, Owned: -1, Phase: "none"}
+	err := s.db.QueryRowContext(ctx, "SELECT phase,sid,manual_until,owned,receipt,stamp,seq,name,review_from,command_date,command_seq FROM members WHERE chat=? AND uid=?", chat, uid).Scan(&m.Phase, &m.SID, &m.Manual, &m.Owned, &m.Receipt, &m.Stamp, &m.Seq, &m.Name, &m.ReviewFrom, &m.CommandDate, &m.CommandSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return m, nil
+	}
+	if err != nil || m.SID == "" {
+		return m, err
+	}
+	var raw []byte
+	err = s.db.QueryRowContext(ctx, "SELECT policy,deadline,cooldown,attempts,question,prompt,notice FROM verification_sessions WHERE sid=?", m.SID).Scan(&raw, &m.Deadline, &m.Cooldown, &m.Attempts, &m.Question, &m.Prompt, &m.Notice)
+	if err == nil {
+		err = json.Unmarshal(raw, &m.Policy)
+	}
+	return m, err
+}
+func (m State) save(t *sql.Tx) error {
+	sid := ""
+	if m.verifying() {
+		sid = m.SID
+	}
+	_, err := t.Exec(`INSERT INTO members (chat,uid,phase,sid,manual_until,owned,receipt,stamp,seq,name,review_from,command_date,command_seq)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE phase=?,sid=?,manual_until=?,owned=?,receipt=?,stamp=?,seq=?,name=?,review_from=?,command_date=?,command_seq=?`, m.Chat, m.UID, m.Phase, sid, m.Manual, m.Owned, m.Receipt, m.Stamp, m.Seq, m.Name, m.ReviewFrom, m.CommandDate, m.CommandSeq, m.Phase, sid, m.Manual, m.Owned, m.Receipt, m.Stamp, m.Seq, m.Name, m.ReviewFrom, m.CommandDate, m.CommandSeq)
+	if err != nil {
+		return err
+	}
+	_, err = t.Exec("UPDATE verification_sessions SET ended=? WHERE chat=? AND uid=? AND ended=0 AND sid<>?", now(), m.Chat, m.UID, sid)
+	if err != nil {
+		return err
+	}
+	if _, err = t.Exec("DELETE FROM verification_prompts WHERE uid=? AND sid IN (SELECT sid FROM verification_sessions WHERE chat=? AND uid=? AND ended>0)", m.UID, m.Chat, m.UID); err != nil {
+		return err
+	}
+	if sid == "" {
+		return err
+	}
+	_, err = t.Exec(`INSERT INTO verification_sessions (sid,chat,uid,policy,deadline,cooldown,attempts,question,prompt,notice)
+ VALUES(?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE deadline=?,cooldown=?,attempts=?,question=?,prompt=?,notice=?`, sid, m.Chat, m.UID, encode(m.Policy), m.Deadline, m.Cooldown, m.Attempts, m.Question, m.Prompt, m.Notice, m.Deadline, m.Cooldown, m.Attempts, m.Question, m.Prompt, m.Notice)
+	if err != nil || m.Prompt == 0 {
+		return err
+	}
+	_, err = t.Exec("INSERT INTO verification_prompts(uid,msg,sid) VALUES(?,?,?) ON DUPLICATE KEY UPDATE sid=?", m.UID, m.Prompt, sid, sid)
+	return err
+}
+
+type task struct {
+	*Service
+	Job
+	ctx       context.Context
+	rules     Rules
+	basic     bool
+	m         State
+	dirty     bool
+	follow    []Event
+	delivery  int64
+	moderated bool
+}
+
+func (x *task) add(kind string, due int64, arg string, msg int64) {
+	sid := x.m.SID
+	if kind == "release" || kind == "expire" || kind == "receipt" || kind == "welcome" || kind == "private" && !x.m.verifying() {
+		sid = ""
+	}
+	x.follow = append(x.follow, Event{Kind: kind, Chat: x.Chat, UID: x.UID, SID: sid, Phase: x.m.Phase, Generation: x.m.Seq, Other: due, Arg: arg, Msg: msg, Topic: x.Topic})
+}
+func (x *task) finish() error {
+	return transact(x.ctx, x.db, func(t *sql.Tx) error {
+		if x.Kind == "seen_join" {
+			_, err := t.Exec("UPDATE scheduled_jobs SET kind='seen_join',status='review',note='停用期间入群，仅供核对',updated=?,payload=JSON_OBJECT() WHERE id=? AND status='running'", now(), x.ID)
+			return err
+		}
+		res, err := t.Exec("UPDATE scheduled_jobs SET status='done', updated=?,payload=JSON_OBJECT() WHERE id=? AND status IN('running','sending')", now(), x.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errConflict
+		}
+		if x.dirty {
+			if err := x.m.save(t); err != nil {
+				return err
+			}
+			metric := ""
+			switch {
+			case x.Kind == "join":
+				metric = "today_join"
+			case x.Kind == "unlock" && x.m.Phase == "passed":
+				metric = "today_pass"
+			case (x.Kind == "answer" || x.Kind == "timeout") && (x.m.Phase == "held" || x.m.Phase == "kicking"):
+				metric = "today_fail"
+			}
+			if metric != "" {
+				if _, err := t.Exec(metricSQL, metric); err != nil {
+					return err
+				}
+			}
+		}
+		for _, e := range x.follow {
+			if err := queue(t, e, max(e.Other, now())); err != nil {
+				return err
+			}
+		}
+		if x.delivery != 0 {
+			if _, err := t.Exec("UPDATE message_deliveries SET msg=?,status='sent' WHERE job=?", x.delivery, x.ID); err != nil {
+				return err
+			}
+		}
+		if x.moderated {
+			_, err = t.Exec("UPDATE moderation_actions SET result='done' WHERE job=?", x.ID)
+		}
+		return err
+	})
+}
+func (x *task) send(method string, p Params, out any) error {
+	err := transact(x.ctx, x.db, func(t *sql.Tx) error {
+		res, err := t.Exec("UPDATE scheduled_jobs SET status='sending',updated=? WHERE id=? AND status='running'", now(), x.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errConflict
+		}
+		if method == "sendMessage" {
+			_, err = t.Exec("INSERT INTO message_deliveries(job,chat,status,created) VALUES(?,?,'sending',?) ON DUPLICATE KEY UPDATE status='sending'", x.ID, p["chat_id"], now())
+		} else {
+			_, err = t.Exec("INSERT INTO moderation_actions VALUES(?,?,?,?,?,'sending',?) ON DUPLICATE KEY UPDATE result='sending'", x.ID, x.Chat, x.UID, x.Actor, method, now())
+		}
+		return err
+	})
+	if err != nil {
+		return err
+	}
+	x.moderated = method != "sendMessage"
+	return x.api.call(x.ctx, method, p, out)
+}
+func (s *Service) run(ctx context.Context, j Job) error {
+	x := &task{Service: s, Job: j, ctx: ctx}
+	if s.observe {
+		return errConflict
+	}
+	// The job may have been claimed before the admin acquired the group lock.
+	if j.ID > 0 && j.Chat < 0 {
+		var running bool
+		if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE id=? AND status='running')", j.ID).Scan(&running); err != nil || !running {
+			return err
+		}
+	}
+	if err := x.process(); err != nil {
+		return err
+	}
+	return x.finish()
+}
+func (x *task) process() error {
+	switch x.Kind {
+	case "resolve":
+		e := x.Event
+		err := resolvePrompt(x.db.QueryRowContext(x.ctx, promptSQL, e.UID, e.Msg), &e)
+		if errors.Is(err, sql.ErrNoRows) {
+			if e.Arg != "" {
+				x.add("plain", 0, "题目已过期，请重新发送 /verify。", 0)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		e.Kind = "answer"
+		x.follow = append(x.follow, e)
+		return nil
+	case "select":
+		return x.choose()
+	case "migrate":
+		return x.move()
+	case "cleanup":
+		return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
+	case "plain":
+		return x.deliver()
+	case "help":
+		if x.Chat > 0 {
+			x.add("plain", 0, "群管理助手 · 发送 /verify 进行入群验证或补验。", 0)
+			return nil
+		}
+	}
+	group, err := repository.New(x.db).GroupRules(x.ctx, x.Chat)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err = json.Unmarshal(group.Rules, &x.rules); err != nil || !x.rules.valid() {
+		return errConflict
+	}
+	x.basic = group.Kind != "supergroup"
+	// The poller can commit earlier updates after offline cancellation, even
+	// after the group is active again. Apply the cutoff to source events only.
+	if group.ActiveAfter < 0 || group.ActiveAfter > 0 && x.Date <= group.ActiveAfter {
+		switch x.Kind {
+		case "join":
+			x.Kind = "seen_join"
+			return nil
+		case "mute", "unmute", "del", "help", "usage":
+			return nil
+		case "menu":
+			if group.ActiveAfter < 0 {
+				return nil
+			}
+		}
+	}
+	switch x.Kind {
+	case "menu":
+		return x.menu()
+	case "help":
+		text := "请私聊 @" + x.bot.Username + " 发送 /verify 完成验证。"
+		a, err := x.api.member(x.ctx, x.Chat, x.Actor)
+		if err != nil {
+			return err
+		}
+		if x.rules.Delete && a.can(true, x.basic) {
+			text += "\n/del 删除所回复的消息"
+		}
+		if x.rules.Mute && a.can(false, x.basic) {
+			text += "\n/mute 2h 限时禁言 · /unmute 解禁"
+		}
+		x.add("plain", 0, text, 0)
+		return nil
+	case "usage":
+		if (x.Arg == "/del" && x.rules.Delete) || (x.Arg != "/del" && x.rules.Mute) {
+			x.add("plain", 0, "请回复普通成员的消息使用 "+x.Arg+"。解除手动禁言也可以回复本机器人的禁言回执。", 0)
+		}
+		return nil
+	case "unmute":
+		if x.UID == x.bot.ID {
+			err = x.db.QueryRowContext(x.ctx, "SELECT uid FROM members WHERE chat=? AND receipt=? AND receipt>0", x.Chat, x.Msg).Scan(&x.UID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	x.m, err = x.state(x.ctx, x.Chat, x.UID)
+	if err != nil {
+		return err
+	}
+	if x.SID != "" && x.SID != x.m.SID {
+		return nil
+	}
+	switch x.Kind {
+	case "notice", "prompt", "welcome", "receipt", "private":
+		if x.Phase != "" && x.Kind != "receipt" && (x.Phase != x.m.Phase || x.Generation != x.m.Seq) {
+			return nil
+		}
+		if (x.Kind == "notice" || x.Kind == "prompt") && !x.rules.Verify {
+			return nil
+		}
+		return x.deliver()
+	case "mute", "unmute", "del":
+		return x.command()
+	case "expire":
+		if x.m.Manual > now() || x.m.Owned <= 0 || x.m.verifying() || x.m.Phase == "review" {
+			return nil
+		}
+		x.m.Manual = 0
+		x.m.Owned = -1
+		x.m.Receipt = 0
+		x.dirty = true
+		return nil
+	case "join", "leave", "external":
+		if x.Date < x.m.Stamp || x.Date == x.m.Stamp && x.Seq <= x.m.Seq {
+			return nil
+		}
+		x.m.Stamp = x.Date
+		x.m.Seq = x.Seq
+		x.dirty = true
+		if x.Kind == "external" {
+			if x.Arg == "member" && x.m.Owned > 0 && x.m.Owned <= x.Date && !x.m.verifying() {
+				x.m.Manual = 0
+				x.m.Owned = -1
+				x.m.Receipt = 0
+			} else if x.m.Owned >= 0 || x.m.verifying() {
+				if x.m.Phase != "review" {
+					x.m.ReviewFrom = x.m.Phase
+				}
+				x.m.Phase = "review"
+				x.cleanup()
+			}
+			return nil
+		}
+		if x.Kind == "leave" && x.m.Phase == "kicked" {
+			return nil
+		}
+		x.cleanup()
+		x.m = State{Chat: x.Chat, UID: x.UID, Phase: "left", Name: x.Name, Owned: -1, Stamp: x.Date, Seq: x.Seq}
+		if x.Kind == "leave" {
+			return nil
+		}
+		x.m.Phase = "none"
+		if !x.rules.Verify || x.basic {
+			return nil
+		}
+		if x.Arg == "restricted" {
+			x.m.Phase = "review"
+			x.m.ReviewFrom = "pending"
+			return nil
+		}
+		x.m.Policy = x.rules
+		x.m.SID = randomID()
+		x.m.Phase = "pending"
+		x.m.Deadline = now() + int64(x.rules.Minutes)*60
+		x.add("timeout", x.m.Deadline+60, "", 0)
+		x.add("notice", 0, "", 0)
+		return x.apply()
+	case "cancel":
+		if !x.m.verifying() || x.rules.Verify {
+			return nil
+		}
+		x.cleanup()
+		x.m.Phase = "none"
+		return x.apply()
+	case "review":
+		if x.m.Phase != "review" && x.m.Phase != "unlocking" && x.m.Phase != "kicking" {
+			return nil
+		}
+		live, err := x.api.member(x.ctx, x.Chat, x.UID)
+		if err != nil {
+			return err
+		}
+		if live.Status != "member" {
+			return errConflict
+		}
+		from := x.m.ReviewFrom
+		if x.m.Phase != "review" {
+			from = x.m.Phase
+		}
+		x.cleanup()
+		x.m = State{Chat: x.Chat, UID: x.UID, Name: x.m.Name, Stamp: x.m.Stamp, Seq: x.m.Seq, Owned: -1, Phase: "none", CommandDate: x.m.CommandDate, CommandSeq: x.m.CommandSeq}
+		x.dirty = true
+		switch from {
+		case "passed", "unlocking", "releasing":
+			x.m.Phase = "passed"
+		case "none", "cancelling", "cancelled":
+			// The previous administrator already cancelled this verification.
+		default:
+			if x.rules.Verify {
+				x.m.Phase = "held"
+				x.m.Policy = x.rules
+				x.m.SID = randomID()
+			}
+		}
+		return nil
+	default:
+		return x.verify()
+	}
+}
+func randomID() string { b := make([]byte, 16); rand.Read(b); return hex.EncodeToString(b) }
+func (x *task) cleanup() {
+	if x.m.Notice > 0 {
+		x.add("cleanup", 0, "", x.m.Notice)
+		x.m.Notice = 0
+	}
+}
+func (x *task) move() error {
+	if x.Chat >= 0 || x.Other >= 0 || x.Other == x.Chat {
+		return errConflict
+	}
+	return transact(x.ctx, x.db, func(t *sql.Tx) error {
+		var n int
+		if err := t.QueryRow("SELECT COUNT(*) FROM managed_groups WHERE chat=?", x.Chat).Scan(&n); err != nil || n == 0 {
+			return err
+		}
+		if err := t.QueryRow("SELECT COUNT(*) FROM managed_groups WHERE chat=?", x.Other).Scan(&n); err != nil {
+			return err
+		}
+		if n != 0 {
+			return errConflict
+		}
+		if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
+			return err
+		}
+		for _, table := range []string{"managed_groups", "members", "verification_sessions"} {
+			if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
+				return err
+			}
+		}
+		if _, err := t.Exec("UPDATE bot_chats SET state='migrated' WHERE chat=?", x.Chat); err != nil {
+			return err
+		}
+		if _, err := t.Exec(`UPDATE scheduled_jobs SET chat=?,payload=JSON_SET(payload,'$.Chat',?) WHERE chat=? AND status='wait' AND kind NOT IN('migrate','cleanup')`, x.Other, x.Other, x.Chat); err != nil {
+			return err
+		}
+		return queue(t, Event{Kind: "menu", Chat: x.Other}, now())
+	})
+}
+func (x *task) menu() error {
+	scope := Params{"type": "chat_administrators", "chat_id": x.Chat}
+	cmds := []Params{{"command": "help", "description": "群管理帮助"}, {"command": "verify", "description": "私聊验证"}}
+	if x.rules.Delete {
+		cmds = append(cmds, Params{"command": "del", "description": "删除消息"})
+	}
+	if x.rules.Mute {
+		cmds = append(cmds, Params{"command": "mute", "description": "限时禁言"}, Params{"command": "unmute", "description": "解除禁言"})
+	}
+	return x.api.call(x.ctx, "setMyCommands", Params{"scope": scope, "commands": cmds}, nil)
+}
+func (x *task) command() error {
+	del := x.Kind == "del"
+	if del && !x.rules.Delete || !del && (!x.rules.Mute || x.basic) || x.UID == x.Actor {
+		return nil
+	}
+	for _, uid := range []int64{x.Actor, x.bot.ID} {
+		a, err := x.api.member(x.ctx, x.Chat, uid)
+		if err != nil {
+			return err
+		}
+		if !a.can(del, x.basic) {
+			if uid == x.bot.ID {
+				return errConflict
+			}
+			x.add("plain", 0, "你在本群没有此操作权限。", 0)
+			return nil
+		}
+	}
+	if x.Arg != "" && x.Kind != "mute" {
+		x.add("plain", 0, "该命令不接受附加参数。", 0)
+		return nil
+	}
+	if del {
+		if x.ReplyDate > 0 && now()-x.ReplyDate >= 48*3600 {
+			x.add("plain", 0, "消息已超过 48 小时，无法删除。", 0)
+			return nil
+		}
+		m, err := x.api.member(x.ctx, x.Chat, x.UID)
+		if err != nil {
+			return err
+		}
+		if m.admin() || m.User.Bot || (!m.inside() && m.Status != "left" && m.Status != "kicked") {
+			x.add("plain", 0, "请选择普通成员的消息。", 0)
+			return nil
+		}
+		x.add("plain", 0, "已删除消息。", 0)
+		return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
+	}
+	if x.m.Phase == "review" || x.m.Phase == "unlocking" || x.m.Phase == "kicking" {
+		return errConflict
+	}
+	if x.Date < x.m.Stamp || x.Date == x.m.Stamp && x.Seq < x.m.Seq ||
+		x.Date < x.m.CommandDate || x.Date == x.m.CommandDate && x.Seq <= x.m.CommandSeq {
+		return nil
+	}
+	// A delayed 429 retry must never undo a newer moderator decision.
+	x.m.CommandDate, x.m.CommandSeq = x.Date, x.Seq
+	if x.Kind == "mute" {
+		d := duration(x.Arg, x.rules.Default, x.rules.Max)
+		if d == 0 {
+			x.add("plain", 0, "时长无效，请使用 30m、2h 或 1d，并遵守本群时长上限。", 0)
+			return nil
+		}
+		x.m.Manual = x.Date + d
+		if x.m.Manual <= now() {
+			return nil
+		}
+		x.m.Receipt = 0
+		x.add("receipt", 0, fmt.Sprintf("成员 %d 已禁言 %d 分钟。", x.UID, d/60), x.m.Manual)
+		x.add("expire", x.m.Manual, "", 0)
+	} else {
+		if x.m.Manual <= now() {
+			x.dirty = true
+			x.add("plain", 0, "该成员没有本机器人可解除的手动禁言。", 0)
+			return nil
+		}
+		x.m.Manual = 0
+		x.m.Receipt = 0
+		msg := "已解除手动禁言。"
+		if x.m.verifying() {
+			msg += "入群验证尚未完成。"
+		}
+		x.add("plain", 0, msg, 0)
+	}
+	return x.apply()
+}
+func owns(m State, r Member) bool {
+	if r.Status == "member" {
+		return m.Owned < 0 || m.Owned > 0 && m.Owned <= now()
+	}
+	return r.Status == "restricted" && r.Present && !r.Other && m.Owned >= 0 && r.Until == m.Owned
+}
+
+// A membership change can arrive while a job waits for the Telegram API.
+func (x *task) requireCurrentMember() error {
+	// A restart or a full poll page may still be hiding a leave/rejoin.
+	if x.backlog.Load() || x.last.Load() < now()-50 {
+		return errAwaitDelivery
+	}
+	var changed bool
+	err := x.db.QueryRowContext(x.ctx, `SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE chat=? AND uid=? AND kind IN('leave','join','external') AND status='wait' AND (CAST(payload->>'$.Date' AS UNSIGNED)>? OR (CAST(payload->>'$.Date' AS UNSIGNED)=? AND CAST(payload->>'$.Seq' AS UNSIGNED)>?)))`, x.Chat, x.UID, x.m.Stamp, x.m.Stamp, x.m.Seq).Scan(&changed)
+	if err != nil {
+		return err
+	}
+	if changed {
+		return errAwaitDelivery
+	}
+	return nil
+}
+func (x *task) apply() error {
+	r, err := x.api.member(x.ctx, x.Chat, x.UID)
+	if err != nil {
+		return err
+	}
+	if (x.Kind == "mute" || x.Kind == "unmute") && (r.admin() || r.User.Bot || !r.inside()) {
+		x.follow = nil
+		x.add("plain", 0, "请选择仍在群内的普通成员。", 0)
+		return nil
+	}
+	if !owns(x.m, r) || r.User.Bot || x.basic {
+		if x.Kind == "join" && r.Status == "restricted" {
+			x.m.Phase = "review"
+			x.m.ReviewFrom = "pending"
+			x.follow = nil
+			return nil
+		}
+		return errConflict
+	}
+	if x.Kind == "join" {
+		var newer int
+		err = x.db.QueryRowContext(x.ctx, "SELECT COUNT(*) FROM scheduled_jobs WHERE chat=? AND uid=? AND status='wait' AND kind IN ('leave','join') AND (CAST(payload->>'$.Date' AS UNSIGNED)>? OR (CAST(payload->>'$.Date' AS UNSIGNED)=? AND CAST(payload->>'$.Seq' AS UNSIGNED)>?))", x.Chat, x.UID, x.Date, x.Date, x.Seq).Scan(&newer)
+		if err != nil {
+			return err
+		}
+		if newer > 0 {
+			x.dirty = false
+			x.follow = nil
+			return nil
+		}
+	}
+	want := int64(-1)
+	if x.m.verifying() {
+		want = 0
+	} else if x.m.Manual > now() {
+		want = x.m.Manual
+	}
+	if want > 0 && want < now()+35 {
+		if r.Status == "restricted" && r.Until == 0 {
+			x.add("release", want, "", 0)
+			x.dirty = true
+			return nil
+		}
+		return errConflict
+	}
+	x.dirty = true
+	x.m.Owned = want
+	if owns(x.m, r) {
+		return nil
+	}
+	if x.Kind != "mute" && x.Kind != "unmute" {
+		me, e := x.api.member(x.ctx, x.Chat, x.bot.ID)
+		if e != nil {
+			return e
+		}
+		if !me.can(false, false) {
+			return errConflict
+		}
+	}
+	perms := Params{}
+	for _, key := range strings.Fields("messages audios documents photos videos video_notes voice_notes polls other_messages") {
+		perms["can_send_"+key] = want < 0
+	}
+	for _, key := range strings.Fields("can_add_web_page_previews can_react_to_messages can_edit_tag can_change_info can_invite_users can_pin_messages can_manage_topics") {
+		perms[key] = want < 0
+	}
+	if err = x.requireCurrentMember(); err != nil {
+		return err
+	}
+	err = x.send("restrictChatMember", Params{"chat_id": x.Chat, "user_id": x.UID, "until_date": max(0, want), "permissions": perms, "use_independent_chat_permissions": true}, nil)
+	var f Failure
+	if errors.As(err, &f) && f.Code >= 500 {
+		after, e := x.api.member(x.ctx, x.Chat, x.UID)
+		if e == nil && owns(x.m, after) {
+			return nil
+		}
+	}
+	return err
+}

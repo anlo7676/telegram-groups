@@ -1,0 +1,471 @@
+package groups
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/go-chi/chi/v5"
+	"github.com/pquerna/otp"
+	"github.com/pquerna/otp/totp"
+	"golang.org/x/crypto/argon2"
+	"golang.org/x/term"
+	"io"
+	"io/fs"
+	"mime"
+	"net/http"
+	"strconv"
+	"strings"
+	"telegram-groups/internal/repository"
+	"time"
+)
+
+type Options struct {
+	LogDays      int64 `json:"logDays"`
+	AuditDays    int64 `json:"auditDays"`
+	SessionHours int64 `json:"sessionHours"`
+}
+
+func (o Options) valid() bool {
+	return o.LogDays >= 7 && o.LogDays <= 365 && o.AuditDays >= 30 && o.AuditDays <= 730 && o.SessionHours >= 1 && o.SessionHours <= 24
+}
+func (s *Service) options() Options {
+	var raw []byte
+	var o Options
+	if s.db.QueryRow("SELECT v FROM settings WHERE k='options'").Scan(&raw) == nil && json.Unmarshal(raw, &o) == nil && o.valid() {
+		return o
+	}
+	return Options{90, 180, 8}
+}
+func password(pass, salt []byte) []byte { return argon2.IDKey(pass, salt, 3, 32*1024, 2, 32) }
+func digest(s string) string            { b := sha256.Sum256([]byte(s)); return hex.EncodeToString(b[:]) }
+func createAdmin(db *sql.DB, args []string) error {
+	if len(args) < 1 || len(args) > 2 || len(args) == 2 && args[1] != "--totp" || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[0]) != args[0] || len(args[0]) > 64 {
+		return errors.New("admin <username> [--totp]")
+	}
+	name := args[0]
+	fmt.Print("管理员密码（至少 12 位） ")
+	pass, err := term.ReadPassword(0)
+	if err != nil {
+		return err
+	}
+	if len(pass) < 12 {
+		return errors.New("password too short")
+	}
+	salt, _ := hex.DecodeString(randomID())
+	secret := ""
+	if len(args) == 2 && args[1] == "--totp" {
+		k, err := totp.Generate(totp.GenerateOpts{Issuer: "Telegram Groups", AccountName: name})
+		if err != nil {
+			return err
+		}
+		secret = k.Secret()
+		fmt.Println("\n请立即保存验证器密钥", secret)
+	}
+	_, err = db.Exec("INSERT INTO admin_users(username,salt,hash,totp) VALUES(?,?,?,?)", name, salt, password(pass, salt), secret)
+	return err
+}
+func respond(w http.ResponseWriter, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(data)
+}
+func parse(r *http.Request, v any) bool {
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	return err == nil && media == "application/json" && d.Decode(v) == nil && d.Decode(&struct{}{}) == io.EOF
+}
+func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
+	select {
+	case s.login <- struct{}{}:
+		defer func() { <-s.login }()
+	default:
+		http.Error(w, "请稍后登录", 429)
+		return
+	}
+	var p struct{ User, Pass, Code string }
+	if !parse(r, &p) {
+		http.Error(w, "格式错误", 400)
+		return
+	}
+	var salt, hash []byte
+	var key string
+	err := s.db.QueryRowContext(r.Context(), "SELECT salt,hash,totp FROM admin_users WHERE username=?", p.User).Scan(&salt, &hash, &key)
+	valid := subtle.ConstantTimeCompare(password([]byte(p.Pass), salt), hash) == 1 && err == nil
+	if valid && key != "" {
+		valid, _ = totp.ValidateCustom(p.Code, key, time.Now(), totp.ValidateOpts{Period: 30, Skew: 0, Digits: otp.DigitsSix, Algorithm: otp.AlgorithmSHA1})
+		if valid {
+			step := now() / 30
+			res, e := s.db.Exec("UPDATE admin_users SET last_step=? WHERE username=? AND last_step<?", step, p.User, step)
+			if e != nil {
+				valid = false
+			} else {
+				n, _ := res.RowsAffected()
+				valid = n == 1
+			}
+		}
+	}
+	if !valid {
+		time.Sleep(2 * time.Second)
+		http.Error(w, "登录信息无效", 401)
+		return
+	}
+	ttl := s.options().SessionHours * 3600
+	token := randomID() + randomID()
+	csrf := randomID() + randomID()
+	_, err = s.db.Exec("INSERT INTO admin_sessions VALUES(?,?,?,?)", digest(token), p.User, csrf, now()+ttl)
+	if err != nil {
+		http.Error(w, "会话不可用", 503)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "tg_admin", Value: token, HttpOnly: true, Secure: !s.local, SameSite: http.SameSiteStrictMode, Path: "/", MaxAge: int(ttl)})
+	respond(w, Params{"csrf": csrf})
+}
+func (s *Service) routes(site fs.FS) http.Handler {
+	r := chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			r.Body = http.MaxBytesReader(w, r.Body, 8192)
+			next.ServeHTTP(w, r)
+		})
+	})
+	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if s.last.Load() < now()-90 || s.db.PingContext(r.Context()) != nil {
+			http.Error(w, "not ready", 503)
+			return
+		}
+		respond(w, true)
+	})
+	r.Post("/api/login", s.signIn)
+	r.HandleFunc("/api/*", func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie("tg_admin")
+		if err != nil {
+			http.Error(w, "未登录", 401)
+			return
+		}
+		q := repository.New(s.db)
+		id := digest(cookie.Value)
+		sess, err := q.GetSession(r.Context(), id)
+		if err != nil {
+			http.Error(w, "会话失效", 401)
+			return
+		}
+		if r.Method == "GET" {
+			data, err := s.list(r)
+			if err != nil {
+				http.Error(w, "查询失败", 400)
+				return
+			}
+			respond(w, Params{"csrf": sess.Csrf, "user": sess.Username, "bot": s.bot.Username, "observe": s.observe, "poll": s.last.Load(), "connections": s.db.Stats().InUse, "items": data, "defaults": defaults(), "settings": s.options()})
+			return
+		}
+		if r.Method != "POST" || r.Header.Get("X-CSRF-Token") != sess.Csrf {
+			http.Error(w, "请求校验失败", 403)
+			return
+		}
+		if r.URL.Path == "/api/logout" {
+			if err = q.Logout(r.Context(), id); err != nil {
+				http.Error(w, "退出失败", 503)
+				return
+			}
+			http.SetCookie(w, &http.Cookie{Name: "tg_admin", Path: "/", MaxAge: -1, HttpOnly: true, Secure: !s.local, SameSite: http.SameSiteStrictMode})
+			respond(w, true)
+			return
+		}
+		var p struct {
+			Chat, UID, ID  int64
+			Rules          Rules
+			Settings       Options
+			ConfirmPending *int
+			ConfirmOffline bool
+		}
+		if !parse(r, &p) {
+			http.Error(w, "请求参数错误", 400)
+			return
+		}
+		action := strings.TrimPrefix(r.URL.Path, "/api/")
+		if action == "inspect" {
+			chat, me, err := s.inspect(r.Context(), p.Chat)
+			if err != nil {
+				http.Error(w, "无法检查机器人权限", 400)
+				return
+			}
+			var existing json.RawMessage
+			var pending int
+			if err = s.db.QueryRowContext(r.Context(), "SELECT rules FROM managed_groups WHERE chat=?", p.Chat).Scan(&existing); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				http.Error(w, "读取配置失败", 503)
+				return
+			}
+			if err = s.db.QueryRowContext(r.Context(), pendingSQL, p.Chat).Scan(&pending); err != nil {
+				http.Error(w, "读取成员失败", 503)
+				return
+			}
+			respond(w, Params{"rules": existing, "pending": pending, "title": chat.Title, "type": chat.Type, "status": me.Status, "delete": me.can(true, chat.Type == "group"), "restrict": me.can(false, false) && chat.Type == "supergroup"})
+			return
+		}
+		if s.observe {
+			http.Error(w, "观察模式禁止变更", 403)
+			return
+		}
+		lock := s.lock(p.Chat)
+		lock.Lock()
+		defer lock.Unlock()
+		var c Chat
+		var me Member
+		var offline bool
+		if action == "save" {
+			if p.Chat >= 0 || !p.Rules.valid() {
+				http.Error(w, "配置超出范围或群 ID 无效", 400)
+				return
+			}
+			c, me, err = s.inspect(r.Context(), p.Chat)
+			if errors.Is(err, errConflict) {
+				http.Error(w, "群 ID 或类型不支持", 400)
+				return
+			}
+			var f Failure
+			offline = errors.As(err, &f) && (f.Code == 400 || f.Code == 403) ||
+				err == nil && (me.Status == "left" || me.Status == "kicked")
+			if !offline && (err != nil || !me.inside()) {
+				http.Error(w, "暂时无法核对机器人权限，未修改群规则，请稍后重试", 503)
+				return
+			}
+			if offline && (p.Rules.Verify || p.Rules.Mute || p.Rules.Delete) ||
+				p.Rules.Delete && !me.can(true, c.Type == "group") ||
+				(p.Rules.Verify || p.Rules.Mute) && (c.Type != "supergroup" || !me.can(false, false)) {
+				http.Error(w, "群类型不支持或机器人权限不足", 400)
+				return
+			}
+			if offline && !p.ConfirmOffline {
+				http.Error(w, "请确认离线停用", http.StatusPreconditionFailed)
+				return
+			}
+			if !offline && p.ConfirmOffline {
+				http.Error(w, "机器人已恢复在线，请核对后重新保存", 409)
+				return
+			}
+		}
+		err = transact(r.Context(), s.db, func(t *sql.Tx) error {
+			switch action {
+			case "settings":
+				if !p.Settings.valid() {
+					return errConflict
+				}
+				if _, err := t.Exec("INSERT INTO settings VALUES('options',?) ON DUPLICATE KEY UPDATE v=?", encode(p.Settings), encode(p.Settings)); err != nil {
+					return err
+				}
+			case "save":
+				var pending int
+				if p.Rules.Verify {
+					var cancelling bool
+					if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM scheduled_jobs WHERE chat=? AND kind='cancel' AND status IN ('wait','running','sending'))", p.Chat).Scan(&cancelling); err != nil || cancelling {
+						return errConflict
+					}
+				} else {
+					if err := t.QueryRow(pendingSQL, p.Chat).Scan(&pending); err != nil {
+						return err
+					}
+					if (p.ConfirmPending == nil && pending > 0) || (p.ConfirmPending != nil && *p.ConfirmPending != pending) {
+						return errConflict
+					}
+				}
+				if offline {
+					if err := disableOffline(t, p.Chat, p.Rules, me.Status); err != nil {
+						return err
+					}
+					action = "disable_offline"
+					break
+				}
+				if _, err := t.Exec("INSERT INTO bot_chats(chat,title,kind,state,stamp) VALUES(?,?,?,?,?) ON DUPLICATE KEY UPDATE title=?,kind=?,state=?,stamp=GREATEST(stamp,?)", c.ID, c.Title, c.Type, me.Status, now(), c.Title, c.Type, me.Status, now()); err != nil {
+					return err
+				}
+				if _, err := t.Exec(`INSERT INTO managed_groups(chat,rules) VALUES(?,?)
+       ON DUPLICATE KEY UPDATE active_after=IF(active_after<0,UNIX_TIMESTAMP(),active_after),rules=?`, p.Chat, encode(p.Rules), encode(p.Rules)); err != nil {
+					return err
+				}
+				if pending > 0 {
+					_, err := t.Exec(`INSERT INTO scheduled_jobs(chat,uid,kind,payload,due,updated)
+     SELECT m.chat,m.uid,'cancel',JSON_OBJECT('Kind','cancel','Chat',m.chat,'UID',m.uid,'SID',m.sid),?,?
+     FROM members m LEFT JOIN scheduled_jobs j ON j.chat=m.chat AND j.uid=m.uid AND j.kind='cancel'
+       AND j.status IN ('wait','running','sending') AND j.payload->>'$.SID'=m.sid
+     WHERE m.chat=? AND m.phase IN('held','pending','unlocking','kicking') AND j.id IS NULL`, now(), now(), p.Chat)
+					if err != nil {
+						return err
+					}
+				}
+				if err := queue(t, Event{Chat: p.Chat, Kind: "menu"}, now()); err != nil {
+					return err
+				}
+			case "review":
+				if p.Chat >= 0 || p.UID <= 0 {
+					return errConflict
+				}
+				if err := queue(t, Event{Chat: p.Chat, UID: p.UID, Kind: "review"}, now()); err != nil {
+					return err
+				}
+			case "close":
+				if err := closeReview(t, p.ID, p.Chat); err != nil {
+					return err
+				}
+			default:
+				return errConflict
+			}
+			if p.ID > 0 {
+				action += " " + strconv.FormatInt(p.ID, 10)
+			}
+			_, err := t.Exec("INSERT INTO audit_logs(username,action,chat,uid,created) VALUES(?,?,?,?,?)", sess.Username, action, p.Chat, p.UID, now())
+			return err
+		})
+		if err != nil {
+			http.Error(w, "操作未完成，请核对数据", 409)
+			return
+		}
+		if offline {
+			respond(w, Params{"offline": true})
+			return
+		}
+		respond(w, true)
+	})
+	r.Handle("/*", http.FileServerFS(site))
+	return r
+}
+
+func closeReview(t *sql.Tx, id, chat int64) error {
+	// Keep the outcome on this round, not the submitted answer. Both changes
+	// must be visible together to a racing timeout on the group worker.
+	if _, err := t.Exec(`UPDATE verification_sessions v JOIN scheduled_jobs j ON `+timelySubmission+`
+ SET v.submission_failed=TRUE
+ WHERE j.id=? AND j.chat=? AND j.status='review' AND v.ended=0 AND v.deadline>0`, id, chat); err != nil {
+		return err
+	}
+	res, err := t.Exec("UPDATE scheduled_jobs SET status='done',note='人工核对完毕',updated=?,payload=JSON_OBJECT() WHERE id=? AND chat=? AND status='review'", now(), id, chat)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return errConflict
+	}
+	return nil
+}
+
+// An unreachable group can only be disabled. Preserve existing restrictions
+// for human review instead of scheduling remote actions on the next rejoin.
+func disableOffline(t *sql.Tx, chat int64, rules Rules, status string) error {
+	var existing int64
+	if err := t.QueryRow("SELECT chat FROM managed_groups WHERE chat=? FOR UPDATE", chat).Scan(&existing); err != nil {
+		return err
+	}
+	if status != "left" && status != "kicked" {
+		status = "unknown"
+	}
+	if _, err := t.Exec("UPDATE bot_chats SET state=?,stamp=GREATEST(stamp,?) WHERE chat=?", status, now(), chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE managed_groups SET rules=?, active_after=-1 WHERE chat=?", encode(rules), chat); err != nil {
+		return err
+	}
+	// Keep membership observations and local housekeeping, but never replay a
+	// queued moderation command or start a stale verification on rejoining.
+	if _, err := t.Exec(`UPDATE scheduled_jobs SET status=IF(kind='join','review','done'),
+      kind=IF(kind='join','seen_join',kind),note='已离线停用',updated=?,payload=JSON_OBJECT()
+      WHERE chat=? AND kind NOT IN ('leave','external','expire','migrate') AND status IN ('wait','running')`, now(), chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec("DELETE p FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE s.chat=? AND s.ended=0", chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE verification_sessions SET ended=? WHERE chat=? AND ended=0", now(), chat); err != nil {
+		return err
+	}
+	_, err := t.Exec(`UPDATE members SET review_from=phase,phase='review',sid=''
+      WHERE chat=? AND phase<>'review' AND (phase IN ('held','pending','unlocking','kicking') OR owned=0)`, chat)
+	return err
+}
+
+func (s *Service) inspect(ctx context.Context, chat int64) (Chat, Member, error) {
+	var c Chat
+	if chat >= 0 {
+		return c, Member{}, errConflict
+	}
+	if err := s.api.call(ctx, "getChat", Params{"chat_id": chat}, &c); err != nil {
+		return c, Member{}, err
+	}
+	if c.ID != chat || c.Type != "group" && c.Type != "supergroup" {
+		return c, Member{}, errConflict
+	}
+	m, err := s.api.member(ctx, chat, s.bot.ID)
+	return c, m, err
+}
+
+const pendingSQL = "SELECT COUNT(*) FROM members WHERE chat=? AND phase IN ('held','pending','unlocking','kicking')"
+
+var views = map[string]string{
+	"overview": `SELECT (SELECT COUNT(*) FROM managed_groups) managed,
+ (SELECT COUNT(*) FROM members WHERE phase='review') review,
+ (SELECT COUNT(*) FROM members WHERE phase IN('pending','held')) waiting,
+ (SELECT COUNT(*) FROM members WHERE manual_until>UNIX_TIMESTAMP()) muted,
+ (SELECT COUNT(*) FROM scheduled_jobs WHERE status='review') failed,
+ (SELECT COUNT(*) FROM scheduled_jobs WHERE status='wait' AND due<=UNIX_TIMESTAMP()) queued,
+ (SELECT COALESCE(MAX(UNIX_TIMESTAMP()-due),0) FROM scheduled_jobs WHERE status='wait' AND due<=UNIX_TIMESTAMP()) AS queue_lag,
+ COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='today_join'),0) today_join,
+ COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='today_pass'),0) today_pass,
+ COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='today_fail'),0) today_fail,
+ COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='api_errors'),0) api_errors,
+ (SELECT COUNT(*) FROM members WHERE phase='passed') passed`,
+	"legacy":     `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
+	"groups":     `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
+	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp FROM members ORDER BY phase='review' DESC,stamp DESC,chat,uid",
+	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due FROM scheduled_jobs ORDER BY status='review' DESC,id DESC",
+	"actions":    "SELECT job,chat,uid,actor,action,result,created FROM moderation_actions ORDER BY job DESC",
+	"deliveries": "SELECT job,chat,msg,status,created FROM message_deliveries ORDER BY job DESC",
+	"audit":      "SELECT username,action,chat,uid,created FROM audit_logs ORDER BY id DESC",
+	"admins":     "SELECT username,IF(totp='','未启用','已启用') AS otp FROM admin_users ORDER BY username",
+}
+
+func (s *Service) list(r *http.Request) ([]Params, error) {
+	query, ok := views[strings.TrimPrefix(r.URL.Path, "/api/")]
+	if !ok {
+		return nil, errConflict
+	}
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	rows, err := s.db.QueryContext(r.Context(), query+" LIMIT 50 OFFSET ?", max(0, min(page-1, 100000))*50)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	names, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	result := []Params{}
+	for rows.Next() {
+		data := make([]any, len(names))
+		ptr := make([]any, len(names))
+		for i := range data {
+			ptr[i] = &data[i]
+		}
+		if err = rows.Scan(ptr...); err != nil {
+			return nil, err
+		}
+		item := Params{}
+		for i, v := range data {
+			if b, ok := v.([]byte); ok {
+				if names[i] == "rules" {
+					v = json.RawMessage(b)
+				} else {
+					v = string(b)
+				}
+			}
+			item[names[i]] = v
+		}
+		result = append(result, item)
+	}
+	return result, rows.Err()
+}

@@ -1,0 +1,320 @@
+package groups
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"sync"
+	"sync/atomic"
+	"telegram-groups/internal/repository"
+	"time"
+)
+
+const metricSQL = "INSERT INTO daily_metrics VALUES(FLOOR((UNIX_TIMESTAMP()+28800)/86400),?,1) ON DUPLICATE KEY UPDATE amount=amount+1"
+
+type Service struct {
+	db      *sql.DB
+	api     Client
+	bot     User
+	observe bool
+	local   bool
+	last    atomic.Int64
+	backlog atomic.Bool
+	locks   [127]sync.Mutex
+	login   chan struct{}
+}
+
+func (s *Service) lock(chat int64) *sync.Mutex { return &s.locks[uint64(chat)%127] }
+func now() int64                               { return time.Now().Unix() }
+func encode(v any) string {
+	b, err := json.Marshal(v)
+	if err != nil {
+		panic(err)
+	}
+	return string(b)
+}
+func transact(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) error {
+	t, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer t.Rollback()
+	if err = fn(t); err != nil {
+		return err
+	}
+	return t.Commit()
+}
+func queue(t *sql.Tx, e Event, due int64) error {
+	_, err := t.Exec("INSERT INTO scheduled_jobs(chat,uid,kind,payload,due,updated) VALUES(?,?,?,?,?,?)", e.Chat, e.UID, e.Kind, encode(e), due, now())
+	return err
+}
+func (s *Service) ingest(ctx context.Context, list []Update) error {
+	return transact(ctx, s.db, func(t *sql.Tx) error {
+		var next int64
+		for _, u := range list {
+			next = max(next, u.ID+1)
+			chat, state, e := normalize(u, s.bot)
+			// Only actions and bot membership changes require a replay guard.
+			// Other messages can still discover a group and advance the cursor.
+			if e.Kind != "" || u.Me != nil {
+				res, err := t.Exec("INSERT IGNORE INTO telegram_updates VALUES(?,?,?)", s.bot.ID, u.ID, now())
+				if err != nil {
+					return err
+				}
+				if n, _ := res.RowsAffected(); n == 0 {
+					continue
+				}
+			}
+			if chat.ID < 0 && (chat.Type == "group" || chat.Type == "supergroup") {
+				stamp := e.Date
+				if u.Me != nil {
+					stamp = u.Me.Date
+				}
+				_, err := t.Exec(`INSERT INTO bot_chats(chat,title,kind,state,stamp) VALUES(?,?,?,IF(?='','seen',?),?)
+    ON DUPLICATE KEY UPDATE kind=VALUES(kind),title=IF(stamp<=? AND ?<>'',?,title),state=IF(stamp<=? AND ?<>'',?,state),stamp=GREATEST(stamp,?)`, chat.ID, chat.Title, chat.Type, state, state, stamp, stamp, chat.Title, chat.Title, stamp, state, state, stamp)
+				if err != nil {
+					return err
+				}
+			}
+			if s.observe {
+				// Preserve a read-only handoff list, never replay observation traffic.
+				if e.Kind == "join" || e.Kind == "leave" || e.Kind == "external" {
+					_, err := t.Exec("INSERT INTO scheduled_jobs(chat,uid,kind,payload,due,status,note,updated) VALUES(?,?,?,JSON_OBJECT(),?,'review','观察期变动，仅供核对',?)", e.Chat, e.UID, "seen_"+e.Kind, e.Date, now())
+					if err != nil {
+						return err
+					}
+				}
+				continue
+			}
+			if e.Kind == "" {
+				continue
+			}
+			if e.Kind == "answer" {
+				err := resolvePrompt(t.QueryRowContext(ctx, promptSQL, e.UID, e.Msg), &e)
+				if errors.Is(err, sql.ErrNoRows) {
+					// The user may answer between sendMessage and committing its message ID.
+					e.Kind = "resolve"
+					if err = queue(t, e, now()+2); err != nil {
+						return err
+					}
+					continue
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if err := queue(t, e, now()); err != nil {
+				return err
+			}
+		}
+		_, err := t.Exec("UPDATE polling_state SET next_id=IF(?=0,next_id,?),last_ok=? WHERE bot=?", next, next, now(), s.bot.ID)
+		return err
+	})
+}
+
+const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0"
+
+func resolvePrompt(row *sql.Row, e *Event) error { return row.Scan(&e.Chat, &e.SID) }
+
+var errAwaitDelivery = errors.New("waiting for incoming updates")
+
+func (s *Service) poll(ctx context.Context) {
+	for ctx.Err() == nil {
+		cursor, err := repository.New(s.db).GetCursor(ctx, s.bot.ID)
+		var list []Update
+		if err == nil {
+			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "chat_member", "my_chat_member"}}, &list)
+		}
+		if err == nil {
+			err = s.ingest(ctx, list)
+		}
+		if err == nil {
+			s.backlog.Store(len(list) >= 100)
+			s.last.Store(now())
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		var f Failure
+		errors.As(err, &f)
+		slog.Warn("poll delayed", "code", f.Code)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(max(3, f.Retry)) * time.Second):
+		}
+	}
+}
+
+type Job struct {
+	ID       int64
+	Attempts int
+	Event
+}
+
+func (s *Service) claim(ctx context.Context) (j Job, err error) {
+	err = transact(ctx, s.db, func(t *sql.Tx) error {
+		var raw []byte
+		err := t.QueryRow(`SELECT id,payload,attempts FROM scheduled_jobs j WHERE status='wait' AND due<=?
+   AND NOT EXISTS(SELECT 1 FROM scheduled_jobs k WHERE k.chat=j.chat AND k.status IN ('running','sending'))
+   AND NOT EXISTS(SELECT 1 FROM scheduled_jobs m WHERE m.kind='migrate' AND m.status IN ('wait','running') AND m.id<j.id AND CAST(m.payload->>'$.Other' AS SIGNED)=j.chat)
+   ORDER BY due,id LIMIT 1 FOR UPDATE SKIP LOCKED`, now()).Scan(&j.ID, &raw, &j.Attempts)
+		if err != nil {
+			return err
+		}
+		if err = json.Unmarshal(raw, &j.Event); err != nil {
+			return err
+		}
+		_, err = t.Exec("UPDATE scheduled_jobs SET status='running',updated=? WHERE id=?", now(), j.ID)
+		return err
+	})
+	return
+}
+func (s *Service) worker(ctx context.Context, jobs <-chan Job) {
+	for j := range jobs {
+		l := s.lock(j.Chat)
+		l.Lock()
+		err := s.run(ctx, j)
+		if errors.Is(err, errAwaitDelivery) {
+			if _, e := s.db.Exec("UPDATE scheduled_jobs SET status='wait',due=?,updated=? WHERE id=? AND status='running'", now()+5, now(), j.ID); e != nil {
+				slog.Warn("cannot defer timeout", "job", j.ID)
+			}
+		} else if err != nil {
+			var f Failure
+			api := errors.As(err, &f)
+			status := "review"
+			note := "本地处理失败"
+			delay := min(900, 2<<min(j.Attempts, 9))
+			if api {
+				_, _ = s.db.Exec(metricSQL, "api_errors")
+				note = f.Error()
+				delay = max(delay, f.Retry)
+			}
+			if errors.Is(err, errConflict) {
+				note = errConflict.Error()
+			}
+			if !errors.Is(err, errConflict) && (!api || f.Code == 429 || f.Code >= 500) && j.Attempts < 5 {
+				status = "wait"
+			}
+			// A crash or ambiguous response after publishing a mutation must not replay it.
+			outcome := "unknown"
+			if f.Code >= 400 && f.Code < 500 {
+				outcome = "denied"
+			}
+			_, saveErr := s.db.Exec(`UPDATE scheduled_jobs j
+ LEFT JOIN moderation_actions a ON a.job=j.id AND a.result='sending'
+ LEFT JOIN message_deliveries d ON d.job=j.id AND d.status='sending'
+ SET j.note=?,j.attempts=j.attempts+1,j.due=?,j.updated=?,a.result=?,d.status=?,
+ j.status=IF(j.status='sending' AND ?<>429,'review',?) WHERE j.id=? AND j.status IN('running','sending')`,
+				note, now()+int64(delay), now(), outcome, outcome, f.Code, status, j.ID)
+			if saveErr == nil && (j.Kind == "join" || j.Kind == "ask" || j.Kind == "cancel" || j.Kind == "unlock" || j.Kind == "kick" || j.Kind == "release" || j.Kind == "timeout") {
+				saveErr = s.flagReview(ctx, j)
+			}
+			slog.Warn("job failed", "id", j.ID, "kind", j.Kind, "reason", note, "persisted", saveErr == nil)
+		}
+		l.Unlock()
+	}
+}
+
+// A failed transition must remain visible on the member page. Job closure alone
+// must not operate on Telegram or silently lose a pending restriction.
+func (s *Service) flagReview(ctx context.Context, j Job) error {
+	var status string
+	if err := s.db.QueryRowContext(ctx, "SELECT status FROM scheduled_jobs WHERE id=?", j.ID).Scan(&status); err != nil {
+		return err
+	}
+	if status != "review" {
+		return nil
+	}
+	m, err := s.state(ctx, j.Chat, j.UID)
+	if err != nil {
+		return err
+	}
+	if j.Kind == "join" {
+		if j.Date < m.Stamp || j.Date == m.Stamp && j.Seq <= m.Seq {
+			return nil
+		}
+		m = State{Chat: j.Chat, UID: j.UID, Name: j.Name, Phase: "pending", Owned: -1, Stamp: j.Date, Seq: j.Seq}
+	} else if j.Kind == "release" {
+		if m.Owned != 0 || m.verifying() || m.Phase == "review" || j.Generation != m.Seq {
+			return nil
+		}
+	} else if j.SID == "" || m.SID != j.SID || m.Phase == "review" {
+		return nil
+	}
+	// Only a held member without our restriction could have been muted by
+	// this request. A failed request for a question is handled by the timer.
+	if j.Kind == "ask" && (m.Phase != "held" || m.Owned == 0) {
+		return nil
+	}
+	m.ReviewFrom = m.Phase
+	m.Phase = "review"
+	return transact(ctx, s.db, func(t *sql.Tx) error {
+		if m.Notice > 0 {
+			if err := queue(t, Event{Kind: "cleanup", Chat: j.Chat, Msg: m.Notice}, now()); err != nil {
+				return err
+			}
+		}
+		return m.save(t)
+	})
+}
+func (s *Service) dispatch(ctx context.Context) {
+	jobs := make(chan Job)
+	var workers sync.WaitGroup
+	defer func() { close(jobs); workers.Wait() }()
+	for range 4 {
+		workers.Go(func() { s.worker(ctx, jobs) })
+	}
+	for ctx.Err() == nil {
+		j, err := s.claim(ctx)
+		if err == nil {
+			select {
+			case jobs <- j:
+			case <-ctx.Done():
+				return
+			}
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			slog.Warn("job claim failed")
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+}
+func (s *Service) prune(ctx context.Context) {
+	for ctx.Err() == nil {
+		o := s.options()
+		// Running tasks have bounded HTTP and SQL calls. After a lost DB write,
+		// leave stale actions for reconciliation without replaying a possible mutation.
+		if !s.observe {
+			if err := s.recoverJobs(ctx, now()-300); err != nil {
+				slog.Warn("stale job check failed")
+			}
+		}
+		for _, pair := range []struct {
+			condition string
+			days      int64
+		}{
+			{"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
+			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
+		} {
+			if _, err := s.db.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s < ? LIMIT 1000", pair.condition), now()-pair.days*86400); err != nil {
+				slog.Warn("retention failed")
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Minute):
+		}
+	}
+}

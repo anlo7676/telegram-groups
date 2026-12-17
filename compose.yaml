@@ -1,0 +1,34 @@
+services:
+  groups:
+    build: .
+    image: telegram-groups:local
+    restart: unless-stopped
+    read_only: true
+    environment:
+      LISTEN: "0.0.0.0:7100"
+      DB_DSN: ${DB_DSN:?configure a dedicated MySQL user}
+      BOT_TOKEN: ${BOT_TOKEN:?configure a separate bot}
+      BOT_MODE: ${BOT_MODE:-observe}
+    ports:
+      - "127.0.0.1:7100:7100"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    cpus: "0.50"
+    mem_limit: 256m
+    networks: [mysql]
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    healthcheck:
+      test: ["CMD","wget","-q","-O","/dev/null","http://127.0.0.1:7100/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 60s
+networks:
+  mysql:
+    external: true
+    name: ${MYSQL_NETWORK:-1panel-network}
