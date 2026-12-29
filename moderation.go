@@ -75,6 +75,7 @@ func (x *task) joinPolicy() (bool, error) {
 		return false, err
 	}
 	if p == "black" {
+		x.m.Phase = "black_pending"
 		x.penalty("black", "")
 		return true, nil
 	}
@@ -183,19 +184,26 @@ func (x *task) finishModeration(t *sql.Tx) error {
 }
 func (x *task) moderate() error {
 	g := x.rules.Guard
-	auto := x.Kind == "penalty"
-	if x.Date < now()-120 || x.basic {
+	auto := x.Kind == "penalty" || x.Kind == "case_action"
+	black := auto && x.Op == "black"
+	if black && (x.basic || x.m.Seq != x.Seq || x.m.Stamp != x.Date) {
+		return errConflict
+	}
+	if !black && x.Date < now()-120 || x.basic {
 		return nil
 	}
 	if auto {
-		if x.Phase != digest(encode(g)) {
+		if x.Kind == "penalty" && !black && x.Phase != digest(encode(g)) {
 			return nil
 		}
 		policy, err := x.listPolicy()
 		if err != nil {
 			return err
 		}
-		if x.Op == "black" && policy != "black" || policy == "white" || policy == "filter" && x.Op != "raid" {
+		if black && policy != "black" {
+			return errConflict
+		}
+		if policy == "white" || policy == "filter" && x.Op != "raid" {
 			return nil
 		}
 	} else {

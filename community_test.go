@@ -35,7 +35,7 @@ func testCommunity(t *testing.T, s *Service, db *sql.DB, ingest func(...Update),
 	exec("INSERT INTO managed_groups(chat,rules) VALUES(?,?)", chat.ID, encode(cfg))
 	req := JoinRequest{Chat: chat, From: User{ID: 33}, Contact: 33, Date: now()}
 	ingest(Update{ID: 99231, Request: &req})
-	old := n("SELECT prompt FROM applications WHERE uid=33")
+	old := n("SELECT prompt FROM applications WHERE uid=33 AND current_round=1")
 	if old <= 0 {
 		t.Fatal("prompt")
 	}
@@ -43,7 +43,7 @@ func testCommunity(t *testing.T, s *Service, db *sql.DB, ingest func(...Update),
 	if transact(ctx, db, func(tx *sql.Tx) error { return decide(tx, chat.ID, 33, 99231, "approve") }) == nil {
 		t.Fatal("stale decision")
 	}
-	prompt := n("SELECT prompt FROM applications WHERE uid=33")
+	prompt := n("SELECT prompt FROM applications WHERE uid=33 AND current_round=1")
 	if old == prompt {
 		t.Fatal("stale prompt")
 	}

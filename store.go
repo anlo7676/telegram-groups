@@ -21,6 +21,7 @@ const metricSQL = "INSERT INTO daily_metrics VALUES(FLOOR((UNIX_TIMESTAMP()+2880
 type Service struct {
 	filters        sync.Map
 	limits         limiter
+	admissionGate  sync.Mutex
 	keywordReplies sync.Map
 	db             *sql.DB
 	api            Client
@@ -61,6 +62,13 @@ func queue(t *sql.Tx, e Event, due int64) error {
 	return err
 }
 func (s *Service) ingest(ctx context.Context, list []Update) error {
+	for _, u := range list {
+		if u.Request != nil {
+			s.admissionGate.Lock()
+			defer s.admissionGate.Unlock()
+			break
+		}
+	}
 	return transact(ctx, s.db, func(t *sql.Tx) error {
 		if err := s.fence(ctx, t); err != nil {
 			return err
@@ -227,7 +235,7 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 	})
 }
 
-const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0 UNION ALL SELECT chat,sid FROM external_mutes WHERE uid=? AND prompt=? AND prompt>0 UNION ALL SELECT chat,sid FROM applications WHERE uid=? AND prompt=? AND prompt>0 AND status='open'"
+const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0 UNION ALL SELECT chat,sid FROM external_mutes WHERE uid=? AND prompt=? AND prompt>0 UNION ALL SELECT chat,sid FROM applications WHERE current_round=1 AND uid=? AND prompt=? AND prompt>0 AND status='open'"
 
 func resolvePrompt(row *sql.Row, e *Event) error { return row.Scan(&e.Chat, &e.SID) }
 
@@ -361,6 +369,11 @@ func (s *Service) fail(ctx context.Context, j Job, err error) error {
 		if saveErr != nil {
 			return saveErr
 		}
+		if current == "sending" && f.Code == 429 && status == "wait" {
+			if _, e := t.Exec("UPDATE applications SET processing=0 WHERE sid=? AND processing=?", j.SID, j.ID); e != nil {
+				return e
+			}
+		}
 		return flagReviewTx(ctx, t, j)
 	})
 }
@@ -376,7 +389,7 @@ func (s *Service) flagReview(ctx context.Context, j Job) error {
 	return transact(ctx, s.db, func(t *sql.Tx) error { return flagReviewTx(ctx, t, j) })
 }
 
-const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty','batch')"
+const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty','batch','case_action','decision','answer')"
 
 func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	var status string
@@ -390,10 +403,13 @@ func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	if _, err := t.Exec("UPDATE scheduled_jobs SET payload=JSON_SET(payload,'$.Reconciled',1) WHERE id=?", j.ID); err != nil {
 		return err
 	}
+	if err := reconcileFailure(t, j); err != nil {
+		return err
+	}
 	if j.Kind == "batch" && (j.Op == "mute" || j.Op == "unmute") {
 		j.Kind = j.Op
 	}
-	if (j.Kind == "penalty" || j.Kind == "mod") && (j.Op == "mute" || j.Op == "raid") {
+	if (j.Kind == "penalty" || j.Kind == "mod" || j.Kind == "case_action") && (j.Op == "mute" || j.Op == "raid") {
 		j.Kind = "mute"
 	}
 	switch j.Kind {

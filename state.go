@@ -204,6 +204,11 @@ func (x *task) send(method string, p Params, out any) error {
 	if err := x.pace(method, p); err != nil {
 		return err
 	}
+	// Keep the local application generation stable through the outbound request.
+	if method == "approveChatJoinRequest" || method == "declineChatJoinRequest" {
+		x.admissionGate.Lock()
+		defer x.admissionGate.Unlock()
+	}
 	isMenu := method == "setMyCommands" || method == "deleteMyCommands"
 	err := transact(x.ctx, x.db, func(t *sql.Tx) error {
 		if err := x.fence(x.ctx, t); err != nil {
@@ -218,7 +223,7 @@ func (x *task) send(method string, p Params, out any) error {
 		}
 		if method == "approveChatJoinRequest" || method == "declineChatJoinRequest" {
 			var active bool
-			if err = t.QueryRow("SELECT (processing=0 OR processing=?) FROM applications WHERE sid=? FOR UPDATE", x.ID, x.SID).Scan(&active); err != nil || !active {
+			if err = t.QueryRow("SELECT (processing=0 OR processing=?) AND current_round=1 AND status=IF(?='','open',?) FROM applications WHERE sid=? FOR UPDATE", x.ID, x.Op, x.Op, x.SID).Scan(&active); err != nil || !active {
 				return errConflict
 			}
 			if _, err = t.Exec("UPDATE applications SET processing=? WHERE sid=?", x.ID, x.SID); err != nil {
@@ -263,6 +268,9 @@ func (s *Service) run(ctx context.Context, j Job) error {
 	}
 	if err := x.process(); err != nil {
 		return err
+	}
+	if j.Kind == "penalty" && j.Op == "black" && !x.moderated {
+		return errConflict
 	}
 	if err := x.finish(); err != nil {
 		return err
@@ -426,7 +434,11 @@ func (x *task) process() error {
 		return x.batchAction()
 	}
 	if x.Kind == "case_action" {
-		if !x.rules.Community.Reports || x.Date < now()-120 || x.m.Stamp >= x.Generation {
+		// apply may repurpose Generation for a member sequence on a 429 retry.
+		if x.ReplyDate == 0 {
+			x.ReplyDate = x.Generation
+		}
+		if !x.rules.Community.Reports || x.Date < now()-120 || x.m.Stamp >= x.ReplyDate {
 			return nil
 		}
 		target, err := x.api.member(x.ctx, x.Chat, x.UID)
@@ -442,7 +454,7 @@ func (x *task) process() error {
 		case "warn":
 			return x.warning(false)
 		case "mute", "ban":
-			x.penalty(x.Op, "")
+			return x.moderate()
 		}
 		return nil
 	}
@@ -600,6 +612,18 @@ func (x *task) process() error {
 		}
 		if err := x.requireCurrentMember(); err != nil {
 			return err
+		}
+		if x.m.ReviewFrom == "black_pending" {
+			policy, e := x.listPolicy()
+			if e != nil {
+				return e
+			}
+			if policy == "black" {
+				if x.Kind == "scan" {
+					return nil
+				}
+				return errConflict
+			}
 		}
 		from := x.m.ReviewFrom
 		if x.m.Phase != "review" {

@@ -57,17 +57,18 @@ type AnnouncementSlot struct {
 }
 
 type Application struct {
-	Chat       int64
-	Uid        int64
-	Seq        int64
-	Contact    int64
-	Processing int64
-	Sid        string
-	Question   string
-	Prompt     int64
-	Created    int64
-	Deadline   int64
-	Status     string
+	Chat         int64
+	Uid          int64
+	Seq          int64
+	Contact      int64
+	Processing   int64
+	Sid          string
+	Question     string
+	Prompt       int64
+	Created      int64
+	Deadline     int64
+	Status       string
+	CurrentRound sql.NullInt16
 }
 
 type Arrival struct {
@@ -250,17 +251,21 @@ type TelegramUpdate struct {
 }
 
 type Ticket struct {
-	ID           int64
-	Chat         int64
-	Uid          int64
-	Actor        int64
-	Kind         string
-	Msg          int64
-	Detail       string
-	Status       string
-	Created      int64
-	Notice       int64
-	NotifiedChat int64
+	ID              int64
+	Chat            int64
+	Uid             int64
+	Actor           int64
+	Kind            string
+	Msg             int64
+	Detail          string
+	Status          string
+	Created         int64
+	Notice          int64
+	NotifiedChat    int64
+	RequestedAction string
+	JobID           sql.NullInt64
+	CompletedAt     int64
+	FailureReason   string
 }
 
 type Traffic struct {

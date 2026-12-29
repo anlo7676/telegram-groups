@@ -77,17 +77,27 @@ func acceptCommunity(t *sql.Tx, e *Event) (bool, error) {
 		if c.Admission == "" || e.Date < now()-240 {
 			return false, nil
 		}
-		var prev int64
-		err = t.QueryRow("SELECT seq FROM applications WHERE chat=? AND uid=? FOR UPDATE", e.Chat, e.UID).Scan(&prev)
+		var prev, processing int64
+		var status string
+		err = t.QueryRow("SELECT seq,processing,status FROM applications WHERE chat=? AND uid=? AND current_round=1 FOR UPDATE", e.Chat, e.UID).Scan(&prev, &processing, &status)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return false, err
 		}
 		if prev >= e.Seq {
 			return false, nil
 		}
+		if err == nil {
+			if _, err = t.Exec("UPDATE applications SET current_round=NULL,question='',prompt=0 WHERE chat=? AND uid=? AND current_round=1", e.Chat, e.UID); err != nil {
+				return false, err
+			}
+		}
+		next := "open"
+		if processing != 0 || status == "check" {
+			next = "check"
+		}
 		e.SID = "j_" + randomID()
-		_, err = t.Exec("REPLACE INTO applications(chat,uid,seq,contact,sid,question,created,deadline) VALUES(?,?,?,?,?,?,?,?)", e.Chat, e.UID, e.Seq, e.Actor, e.SID, question(), e.Date, e.Date+280)
-		return c.Admission == "quiz", err
+		_, err = t.Exec("INSERT INTO applications(chat,uid,seq,contact,sid,question,created,deadline,status) VALUES(?,?,?,?,?,?,?,?,?)", e.Chat, e.UID, e.Seq, e.Actor, e.SID, question(), e.Date, e.Date+280, next)
+		return c.Admission == "quiz" && next == "open", err
 	}
 	if !c.Reports || len([]rune(e.Arg)) > 500 || e.Date < now()-300 {
 		return false, nil
@@ -149,7 +159,7 @@ func (x *task) communityTask() error {
 	}
 	var q, status string
 	var contact, deadline, prompt, seq, processing int64
-	err := x.db.QueryRowContext(x.ctx, "SELECT question,status,contact,deadline,prompt,seq,processing FROM applications WHERE chat=? AND uid=? AND sid=?", x.Chat, x.UID, x.SID).Scan(&q, &status, &contact, &deadline, &prompt, &seq, &processing)
+	err := x.db.QueryRowContext(x.ctx, "SELECT question,status,contact,deadline,prompt,seq,processing FROM applications WHERE chat=? AND uid=? AND sid=? AND current_round=1", x.Chat, x.UID, x.SID).Scan(&q, &status, &contact, &deadline, &prompt, &seq, &processing)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -211,6 +221,17 @@ func (x *task) communityTask() error {
 	return x.send(method, Params{"chat_id": x.Chat, "user_id": x.UID}, nil)
 }
 func (x *task) finishCommunity(t *sql.Tx) error {
+	if x.Kind == "case_action" {
+		result, reason := x.Op, ""
+		if !x.moderated && x.warnReason == "" && !x.dirty {
+			result, reason = "skipped", "任务过期、成员状态或策略已经变化"
+		}
+		_, err := t.Exec("UPDATE tickets SET status=?,failure_reason=?,completed_at=? WHERE job_id=? AND status='queued'", result, reason, now(), x.ID)
+		return err
+	}
+	if (x.Kind == "decision" || x.Kind == "answer" && strings.HasPrefix(x.SID, "j_") && x.FirstWait > 0) && x.applicationResult == "" {
+		x.applicationResult = "manual"
+	}
 	if x.Kind == "ticket_notice" && x.delivery > 0 {
 		_, err := t.Exec("UPDATE tickets SET notice=?,notified_chat=? WHERE id=? AND chat=?", x.delivery, x.Other, x.Generation, x.Chat)
 		return err
@@ -220,17 +241,27 @@ func (x *task) finishCommunity(t *sql.Tx) error {
 		return err
 	}
 	if x.applicationResult != "" {
-		_, err := t.Exec("UPDATE applications SET status=?,processing=0,question='',prompt=0 WHERE sid=?", x.applicationResult, x.SID)
+		_, err := t.Exec("UPDATE applications SET status=?,processing=0,question='',prompt=0 WHERE sid=? AND (processing=? OR (processing=0 AND status=IF(?='','open',?)))", x.applicationResult, x.SID, x.ID, x.Op, x.Op)
 		return err
 	}
 	return nil
 }
 func decide(t *sql.Tx, chat, uid, number int64, op string) error {
 	var sid string
+	if op == "reconcile" {
+		res, err := t.Exec("UPDATE applications SET status='manual',processing=0,prompt=0,question='' WHERE chat=? AND uid=? AND seq=? AND current_round=1 AND status='check' AND processing=0", chat, uid, number)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errConflict
+		}
+		return nil
+	}
 	if op != "approve" && op != "decline" {
 		return errConflict
 	}
-	if err := t.QueryRow("SELECT sid FROM applications WHERE chat=? AND uid=? AND seq=? AND processing=0 AND status IN('open','manual') AND created>? FOR UPDATE", chat, uid, number, now()-86400).Scan(&sid); err != nil {
+	if err := t.QueryRow("SELECT sid FROM applications WHERE chat=? AND uid=? AND seq=? AND current_round=1 AND processing=0 AND status IN('open','manual') AND created>? FOR UPDATE", chat, uid, number, now()-86400).Scan(&sid); err != nil {
 		return err
 	}
 	if _, err := t.Exec("UPDATE applications SET status=? WHERE sid=?", op, sid); err != nil {
@@ -253,10 +284,12 @@ func ticketAction(t *sql.Tx, chat, id int64, op string) error {
 		if err := queue(t, Event{Kind: "case_action", Chat: chat, UID: uid, Msg: msg, Op: op, Date: now(), Generation: created}, now()); err != nil {
 			return err
 		}
+		_, err := t.Exec("UPDATE tickets SET requested_action=?,status='queued',job_id=LAST_INSERT_ID() WHERE id=?", op, id)
+		return err
 	default:
 		return errConflict
 	}
-	_, err := t.Exec("UPDATE tickets SET status=? WHERE id=?", op, id)
+	_, err := t.Exec("UPDATE tickets SET status=?,completed_at=? WHERE id=?", op, now(), id)
 	return err
 }
 

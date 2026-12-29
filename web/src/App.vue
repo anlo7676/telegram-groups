@@ -77,6 +77,10 @@ const titles: Record<string, string> = {
   amount: "次数",
   detail: "详情",
   deadline: "答题截止",
+  requested_action: "请求操作",
+  job_id: "关联任务",
+  failure_reason: "处理说明",
+  completed_at: "处理时间",
   uid: "成员 ID",
   live: "实时权限",
   reason: "原因",
@@ -161,7 +165,17 @@ const labels: Row = {
   answer: "答题",
   cleanup: "消息清理",
   welcome: "欢迎消息",
-  processing: "已提交，请核对任务",
+  processing: "执行中",
+  check: "结果待核对",
+  skipped: "未执行",
+  queued: "等待执行",
+  failed: "执行失败",
+  ban: "封禁",
+  warn: "警告",
+  delete: "删帖",
+  ignore: "忽略",
+  close: "结案",
+  black_pending: "等待黑名单核查",
   open: "待处理",
   manual: "人工审核",
   approved: "已批准",
@@ -458,6 +472,7 @@ const fmt = (key: string, value: any) =>
       ? "待投递"
       : [
             "expires",
+            "completed_at",
             "checked",
             "joined_at",
             "verified_at",
@@ -473,6 +488,7 @@ const fmt = (key: string, value: any) =>
         : [
               "kind",
               "action",
+              "requested_action",
               "result",
               "delivery",
               "status",
@@ -650,7 +666,9 @@ function handleCase(row: Row, policy: string) {
   const action = tab.value === "applications" ? "decide" : "ticket";
   run(async () => {
     await ElMessageBox.confirm(
-      `确认对群 ${row.chat} 的成员 ${row.uid} 执行「${policy}」？提交后请查看任务结果。`,
+      policy === "reconcile"
+        ? "请先在 Telegram 核对申请。确认后转为人工处理，不会重新发送审批请求。"
+        : `确认对群 ${row.chat} 的成员 ${row.uid} 执行「${policy}」？提交后请查看任务结果。`,
       "确认处理",
     );
     await api(action, { chat: row.chat, uid: row.uid, id: row.id, policy });
@@ -1287,6 +1305,13 @@ onMounted(async () => {
                   @click="handleCase(row, key)"
                   >{{ label }}</el-button
                 > </template
+              ><el-button
+                v-else-if="tab === 'applications' && row.status === 'check'"
+                link
+                type="primary"
+                :disabled="busy || !reviewable"
+                @click="handleCase(row, 'reconcile')"
+                >已核对，转人工</el-button
               ><template v-else-if="tab === 'tickets' && row.status === 'open'">
                 <el-button
                   v-for="(label, key) in row.kind === 'report'

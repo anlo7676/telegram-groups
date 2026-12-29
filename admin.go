@@ -582,6 +582,12 @@ func disableOffline(t *sql.Tx, chat int64, rules Rules, status string) error {
 	if _, err := t.Exec("UPDATE managed_groups SET rules=?, active_after=-1 WHERE chat=?", encode(rules), chat); err != nil {
 		return err
 	}
+	if _, err := t.Exec("UPDATE applications SET status='check',processing=0 WHERE chat=? AND (processing<>0 OR status IN ('approve','decline'))", chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE tickets SET status='skipped',completed_at=?,failure_reason='已离线停用' WHERE chat=? AND status='queued'", now(), chat); err != nil {
+		return err
+	}
 	// Keep membership observations and local housekeeping, but never replay a
 	// queued moderation command or start a stale verification on rejoining.
 	if _, err := t.Exec(`UPDATE scheduled_jobs SET status=IF(kind='join','review','done'),
@@ -624,8 +630,8 @@ var views = map[string]string{
 	"ranking":      "SELECT chat,uid,day_id*86400-28800 AS created,messages FROM activity ORDER BY day_id DESC,messages DESC,chat,uid",
 	"invites":      "SELECT chat,source,day_id*86400-28800 AS created,joins FROM invitations ORDER BY day_id DESC,joins DESC,chat,source",
 	"violations":   "SELECT * FROM (SELECT chat,reason,COUNT(*) AS amount,MAX(created) AS created FROM guard_hits GROUP BY chat,reason) d ORDER BY amount DESC,chat,reason",
-	"applications": "SELECT chat,uid,seq AS id,IF(processing>0,'processing',status) AS status,created,deadline FROM applications ORDER BY created DESC,seq DESC",
-	"tickets":      "SELECT id,chat,uid,actor,kind,msg,detail,status,created FROM tickets ORDER BY id DESC",
+	"applications": "SELECT chat,uid,seq AS id,IF(processing>0,'processing',status) AS status,created,deadline FROM (SELECT * FROM applications WHERE current_round=1) current_app ORDER BY created DESC,seq DESC",
+	"tickets":      "SELECT id,chat,uid,actor,kind,msg,detail,requested_action,job_id,status,failure_reason,completed_at,created FROM tickets ORDER BY id DESC",
 	"overview": `SELECT (SELECT COUNT(*) FROM managed_groups) managed,
  (SELECT COUNT(*) FROM members WHERE phase='review') review,
  (SELECT COUNT(*) FROM members WHERE phase IN('pending','held')) waiting,
