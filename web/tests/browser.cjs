@@ -49,7 +49,7 @@ const { chromium } = require("playwright-core");
         await page.locator(".el-message-box .el-button--primary").click();
         await page.getByText("成员核对完成").waitFor();
         await page
-          .locator("header .el-button:first-child:not(.is-loading)")
+          .locator("header [aria-label='刷新']:not(.is-loading)")
           .first()
           .waitFor();
       }
@@ -149,7 +149,33 @@ const { chromium } = require("playwright-core");
       }
     }
     await page.setViewportSize({ width: 375, height: 800 });
-    await page.getByText("数据概览", { exact: true }).click();
+    const menu = page.getByRole("button", { name: "打开导航" });
+    await menu.focus();
+    await page.keyboard.press("Enter");
+    const nav = page.getByRole("navigation", { name: "管理导航" });
+    await nav.waitFor();
+    await page.keyboard.press("Escape");
+    await nav.waitFor({ state: "hidden" });
+    await menu.click();
+    await nav.getByRole("button", { name: "数据概览", exact: true }).click();
+    await nav.waitFor({ state: "hidden" });
+    await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+    await page.locator("html.dark").waitFor();
+    for (const width of [375, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.locator(".ring").waitFor();
+      if (
+        await page.evaluate(
+          () => document.documentElement.scrollWidth > innerWidth,
+        )
+      )
+        throw Error("mobile overview overflow");
+    }
+    await page.getByRole("button", { name: "查看任务" }).click();
+    await page.getByRole("heading", { name: "任务队列" }).waitFor();
+    await menu.click();
+    await nav.getByRole("button", { name: "数据概览" }).click();
+    await nav.waitFor({ state: "hidden" });
     await page.locator("article").first().waitFor();
     await page.getByRole("button", { name: "退出" }).click();
     await page.locator("input").first().waitFor();

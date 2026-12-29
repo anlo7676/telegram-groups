@@ -1,5 +1,44 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import {
+  defineAsyncComponent,
+  computed,
+  onMounted,
+  reactive,
+  ref,
+  watch,
+} from "vue";
+import {
+  DataBoard,
+  ChatDotRound,
+  User,
+  Tickets,
+  Service,
+  Warning,
+  Bell,
+  List,
+  Lock,
+  TrendCharts,
+  Histogram,
+  Link,
+  PieChart,
+  Timer,
+  Operation,
+  Promotion,
+  AlarmClock,
+  Clock,
+  FolderChecked,
+  Document,
+  Setting,
+  Refresh,
+  SwitchButton,
+  Menu,
+  Search,
+  CircleCheck,
+  View,
+  Close,
+  ArrowRight,
+  Connection,
+} from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 type Row = Record<string, any>;
 const pages: Record<string, string> = {
@@ -351,7 +390,61 @@ const fields = computed(() =>
     (k) => !["rules", "version"].includes(k),
   ),
 );
-const metrics = computed(() => Object.entries(rows.value[0] || {}));
+const ElDrawer = defineAsyncComponent(
+  () => import("element-plus/es/components/drawer/index.mjs"),
+);
+const compact = window.matchMedia("(max-width: 880px)");
+const mobile = ref(compact.matches),
+  drawer = ref(false);
+compact.addEventListener("change", () => {
+  drawer.value = false;
+  mobile.value = compact.matches;
+});
+const symbols: Record<string, typeof DataBoard> = {
+  overview: DataBoard,
+  groups: ChatDotRound,
+  members: User,
+  applications: Tickets,
+  tickets: Service,
+  hits: Warning,
+  warnings: Bell,
+  lists: List,
+  raids: Lock,
+  activity: TrendCharts,
+  ranking: Histogram,
+  invites: Link,
+  violations: PieChart,
+  jobs: Timer,
+  actions: Operation,
+  deliveries: Promotion,
+  alerts: AlarmClock,
+  history: Clock,
+  legacy: FolderChecked,
+  audit: Document,
+  admins: Setting,
+};
+const metrics = computed<Row>(() => rows.value[0] || {});
+const summaries = [
+  { key: "managed", icon: ChatDotRound, page: "groups", tone: "blue" },
+  { key: "passed", icon: CircleCheck, page: "members", tone: "green" },
+  { key: "waiting", icon: Clock, page: "members", tone: "purple" },
+  { key: "review", icon: View, page: "members", tone: "orange" },
+];
+const results = computed(
+  () => Number(metrics.value.today_pass) + Number(metrics.value.today_fail),
+);
+const passShare = computed(() =>
+  results.value ? (100 * Number(metrics.value.today_pass)) / results.value : 0,
+);
+const formatCount = (value: unknown) =>
+  value == null ? "—" : Number(value).toLocaleString("zh-CN");
+function navigate(key: string) {
+  run(async () => {
+    await load(key, 1);
+    drawer.value = false;
+    window.scrollTo(0, 0);
+  });
+}
 const fmt = (key: string, value: any) =>
   key === "intended_until"
     ? value == null
@@ -738,7 +831,13 @@ onMounted(async () => {
 <template>
   <div v-if="!session.user" class="signin">
     <el-card class="box" shadow="never"
-      ><b>TELEGRAM GROUPS</b>
+      ><span class="mark" aria-hidden="true"
+        ><svg viewBox="0 0 40 40">
+          <path
+            fill="currentColor"
+            d="M6 19 32 8q2-1 1.5 2l-5 22q-.5 2-2.5.6L15 24l13-12-16 10-6-1q-2-.8 0-2Z"
+          /></svg></span
+      ><b>Telegram Groups</b>
       <h1>登录群管理后台</h1>
       <el-form label-position="top" @submit.prevent="signIn"
         ><el-form-item label="管理员账号"
@@ -755,6 +854,7 @@ onMounted(async () => {
           ><el-input
             v-model.trim="login.code"
             maxlength="6"
+            inputmode="numeric"
             autocomplete="one-time-code"
         /></el-form-item>
         <el-button
@@ -768,34 +868,84 @@ onMounted(async () => {
     >
   </div>
   <div v-else class="layout">
-    <aside>
-      <strong>Telegram Groups</strong>
-      <nav>
+    <component
+      :is="mobile ? ElDrawer : 'aside'"
+      v-bind="
+        mobile
+          ? {
+              modelValue: drawer,
+              direction: 'ltr',
+              size: 'min(316px,90vw)',
+              withHeader: false,
+              title: '管理导航',
+            }
+          : {}
+      "
+      @update:model-value="drawer = $event"
+      class="sidebar"
+    >
+      <div class="brand">
+        <span class="mark" aria-hidden="true"
+          ><svg viewBox="0 0 40 40">
+            <path
+              fill="currentColor"
+              d="M6 19 32 8q2-1 1.5 2l-5 22q-.5 2-2.5.6L15 24l13-12-16 10-6-1q-2-.8 0-2Z"
+            /></svg></span
+        ><strong>Telegram Groups</strong
+        ><button
+          v-if="mobile"
+          class="plain"
+          aria-label="关闭导航"
+          @click="drawer = false"
+        >
+          <Close />
+        </button>
+      </div>
+      <small class="identity"
+        >@{{ session.bot }}<br v-if="mobile" /><span v-if="mobile"
+          >{{ session.user }} · {{ roleNames[session.role] }}</span
+        ></small
+      >
+      <nav aria-label="管理导航">
         <template v-for="part in sections" :key="part.name">
           <span class="nav-group">{{ part.name }}</span>
           <button
             v-for="key in part.keys"
             :key="key"
             :class="{ active: tab === key }"
-            @click="run(() => load(key, 1))"
+            :aria-current="tab === key ? 'page' : undefined"
+            @click="navigate(key)"
           >
-            {{ pages[key] }}
+            <component :is="symbols[key]" aria-hidden="true" />{{ pages[key] }}
           </button></template
         >
       </nav>
-    </aside>
+    </component>
     <main>
       <header>
-        <div>
-          <small
-            >@{{ session.bot }} · {{ session.user }} ·
-            {{ roleNames[session.role] }}</small
+        <div class="heading">
+          <button
+            v-if="mobile"
+            class="plain"
+            aria-label="打开导航"
+            @click="drawer = true"
           >
-          <h2>{{ pages[tab] }}</h2>
+            <Menu />
+          </button>
+          <h1>{{ pages[tab] }}</h1>
         </div>
-        <div>
-          <el-button :loading="busy" @click="run(() => load())">刷新</el-button
-          ><el-button
+        <div class="tools">
+          <small>{{ session.user }} · {{ roleNames[session.role] }}</small>
+          <el-button
+            aria-label="刷新"
+            :icon="Refresh"
+            :loading="busy"
+            @click="run(() => load())"
+            ><span>刷新</span></el-button
+          >
+          <el-button
+            aria-label="退出"
+            :icon="SwitchButton"
             @click="
               run(async () => {
                 await api('logout', {});
@@ -813,24 +963,98 @@ onMounted(async () => {
         :closable="false"
       />
       <template v-if="tab === 'overview'">
-        <section>
-          <article v-for="[key, val] in metrics" :key="key">
-            <small>{{ titles[key] }}</small>
-            <h1>{{ val }}</h1>
-          </article>
-        </section>
-        <el-card shadow="never"
-          ><el-tag
-            :type="
-              session.poll * 1000 > Date.now() - 90000 ? 'success' : 'danger'
-            "
+        <div class="botline">
+          <span
+            class="status"
+            :class="{ late: !(session.poll * 1000 > Date.now() - 90000) }"
             >{{
               session.poll * 1000 > Date.now() - 90000 ? "轮询正常" : "等待轮询"
-            }}</el-tag
-          >
-          最近接收检查 {{ fmt("created", session.poll) }} · MySQL 使用中
-          {{ session.connections }} / 10</el-card
-        >
+            }}</span
+          ><b>@{{ session.bot }}</b
+          ><small>最近检查 {{ fmt("created", session.poll) }}</small>
+        </div>
+        <section class="summary" aria-label="群组与成员">
+          <template v-for="item in summaries" :key="item.key">
+            <article v-if="item.key in metrics">
+              <button
+                :title="`查看${pages[item.page]}`"
+                :class="item.tone"
+                @click="navigate(item.page)"
+              >
+                <span class="glyph"
+                  ><component :is="item.icon" aria-hidden="true"
+                /></span>
+                {{ titles[item.key] }}<ArrowRight aria-hidden="true" />
+                <strong>{{ formatCount(metrics[item.key]) }}</strong>
+              </button>
+            </article>
+          </template>
+        </section>
+        <div class="panels">
+          <section v-if="'today_pass' in metrics" class="panel">
+            <h2>今日验证 <small>北京时间</small></h2>
+            <div class="verification">
+              <div
+                title="今日通过次数 ÷（今日通过次数 + 今日未通过次数）"
+                class="ring"
+                :class="{ empty: !results }"
+                :style="{ '--pass': passShare + '%' }"
+              >
+                <div>
+                  <strong>{{
+                    results ? Number(passShare.toFixed(1)) + "%" : "—"
+                  }}</strong
+                  ><small>通过占比</small>
+                </div>
+              </div>
+              <dl>
+                <div
+                  v-for="key in ['today_join', 'today_pass', 'today_fail']"
+                  :key="key"
+                >
+                  <dt>{{ titles[key] }}</dt>
+                  <dd>{{ formatCount(metrics[key]) }}</dd>
+                </div>
+              </dl>
+            </div>
+          </section>
+          <section class="panel">
+            <h2>
+              处理状态<button class="text-link" @click="navigate('jobs')">
+                查看任务<ArrowRight aria-hidden="true" />
+              </button>
+            </h2>
+            <dl>
+              <template
+                v-for="key in ['failed', 'queued', 'queue_lag', 'muted']"
+                :key="key"
+              >
+                <div v-if="key in metrics">
+                  <dt>{{ titles[key] }}</dt>
+                  <dd
+                    :class="{
+                      attention: key === 'failed' && Number(metrics[key]) > 0,
+                    }"
+                  >
+                    {{ formatCount(metrics[key]) }}
+                  </dd>
+                </div></template
+              >
+            </dl>
+          </section>
+        </div>
+        <section class="panel system">
+          <h2><Connection aria-hidden="true" />系统运行</h2>
+          <div>
+            MySQL 连接 <b>{{ session.connections }} / 10</b>
+          </div>
+          <div v-if="'api_errors' in metrics">
+            {{ titles.api_errors }} <b>{{ formatCount(metrics.api_errors) }}</b>
+          </div>
+          <button class="text-link" @click="navigate('alerts')">
+            查看告警<ArrowRight aria-hidden="true" />
+          </button>
+        </section>
       </template>
       <template v-else>
         <el-card v-if="tab === 'admins'" shadow="never"
@@ -934,6 +1158,7 @@ onMounted(async () => {
           >
           <el-input
             v-model="search"
+            :prefix-icon="Search"
             :placeholder="
               serverSearch
                 ? '搜索全部记录，回车查询'
@@ -1139,7 +1364,8 @@ onMounted(async () => {
     <el-dialog
       v-model="modal"
       :title="target.title + ' · 群规则'"
-      width="min(92vw,490px)"
+      width="min(94vw,640px)"
+      class="rules"
     >
       <el-form label-width="150px" label-position="left">
         <details v-if="rule.community" class="policy">
@@ -1528,222 +1754,4 @@ onMounted(async () => {
     >
   </div>
 </template>
-<style>
-.policy {
-  padding: 12px;
-  background: #f3f6fa;
-  margin: 10px 0 18px;
-  border-radius: 8px;
-}
-.policy summary {
-  cursor: pointer;
-  color: #176b91;
-  font-weight: 600;
-}
-.policy > * {
-  margin-bottom: 10px;
-}
-.keywords {
-  margin: -8px 0 20px;
-  color: #52667a;
-}
-.keyword-row {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 1fr) auto;
-  gap: 8px;
-  margin: 12px 0;
-}
-.keyword-row .el-textarea,
-.keyword-row small {
-  grid-column: 1 / -1;
-}
-.keyword-test {
-  display: grid;
-  justify-items: start;
-  gap: 8px;
-  margin-top: 12px;
-  overflow-wrap: anywhere;
-}
-.keyword-preview {
-  white-space: pre-wrap;
-  padding: 8px 12px;
-  background: #edf6f8;
-  color: #14465a;
-  border-radius: 8px;
-}
-:root {
-  font:
-    15px/1.55 system-ui,
-    "Microsoft YaHei",
-    sans-serif;
-  color: #162a43;
-  background: #f3f6fa;
-  --el-color-primary: #176b91;
-}
-.signin,
-.layout {
-  min-height: 100vh;
-  display: grid;
-}
-.signin {
-  place-items: center;
-  background: linear-gradient(135deg, #0b293e, #16737c);
-}
-.box {
-  width: min(90vw, 390px);
-  padding: 18px;
-  border-radius: 16px;
-}
-.box b {
-  color: #147a80;
-  letter-spacing: 2px;
-  font-size: 12px;
-}
-.box h1 {
-  font-size: 24px;
-  margin: 8px 0 28px;
-}
-.nav-group {
-  padding: 12px 16px 3px;
-  color: #89b7c2;
-  font-size: 12px;
-  letter-spacing: 2px;
-}
-.range {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  align-items: center;
-  margin-bottom: 12px;
-}
-.range input {
-  border: 1px solid #ccd9e2;
-  border-radius: 5px;
-  padding: 5px;
-  color: #29485c;
-}
-.commands {
-  display: flex;
-  gap: 6px;
-  flex-wrap: wrap;
-  margin: 0 0 12px;
-}
-.commands button {
-  margin: 0 !important;
-}
-@media (min-width: 801px) {
-  aside {
-    height: 100vh;
-    position: sticky;
-    top: 0;
-    overflow: auto;
-    box-sizing: border-box;
-  }
-}
-.layout {
-  grid-template-columns: 216px minmax(0, 1fr);
-}
-aside {
-  background: #102b40;
-  color: white;
-  padding: 26px 14px;
-}
-strong {
-  display: block;
-  font-size: 18px;
-  padding: 5px 12px 28px;
-}
-nav {
-  display: grid;
-  gap: 6px;
-}
-nav button {
-  border: none;
-  background: none;
-  text-align: left;
-  cursor: pointer;
-  padding: 8px 16px;
-  border-radius: 8px;
-  color: #bed4df;
-  font-size: 15px;
-}
-nav button:hover,
-.active {
-  background: #19556b;
-  color: white;
-}
-main {
-  padding: 32px 4%;
-  min-width: 0;
-}
-header,
-.bar,
-footer {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 12px;
-  margin: 18px 0;
-}
-header {
-  margin-top: 0;
-}
-small {
-  color: #607991;
-  font-size: 14px;
-}
-h1,
-h2 {
-  margin: 5px 0;
-}
-section {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(174px, 1fr));
-  gap: 16px;
-  margin: 22px 0;
-}
-article {
-  background: white;
-  padding: 22px;
-  border: 1px solid #e1eaf1;
-  border-radius: 10px;
-}
-footer {
-  justify-content: end;
-}
-.el-card {
-  border-radius: 10px;
-}
-@media (max-width: 800px) {
-  .layout {
-    display: block;
-  }
-  aside {
-    padding: 10px;
-  }
-  strong {
-    padding: 4px 10px;
-  }
-  nav {
-    display: flex;
-    overflow: auto;
-  }
-  .nav-group {
-    display: none;
-  }
-  nav button {
-    flex: none;
-    padding: 9px;
-  }
-  main {
-    padding: 18px 12px;
-  }
-  section {
-    grid-template-columns: 1fr 1fr;
-    gap: 10px;
-  }
-  article {
-    padding: 14px;
-  }
-}
-</style>
+<style src="./admin.css"></style>
