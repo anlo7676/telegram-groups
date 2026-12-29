@@ -142,6 +142,7 @@ func TestMySQL(t *testing.T) {
 	msg := 100
 	var welcomes, deleted []int64
 	var notices []string
+	var keywordReplies []Params
 	calls := map[string]int{}
 	lost := false
 	limitKick := false
@@ -175,6 +176,9 @@ func TestMySQL(t *testing.T) {
 		case "/sendMessage":
 			msg++
 			body, _ := p["text"].(string)
+			if body == "群规 <详情>" {
+				keywordReplies = append(keywordReplies, p)
+			}
 			if strings.HasPrefix(body, "欢迎 ") {
 				welcomes = append(welcomes, int64(msg))
 			}
@@ -726,6 +730,43 @@ func TestMySQL(t *testing.T) {
 		count("SELECT COUNT(*) FROM members WHERE chat=-704 AND uid=705 AND phase='passed' AND sid=''") != 1 {
 		t.Error("review after reactivation did not respect earlier verification")
 	}
+	t.Run("keyword replies", func(t *testing.T) {
+		cfg := defaults()
+		cfg.KeywordEnabled = true
+		cfg.Keywords = []KeywordRule{{"群规", "contains", "群规 <详情>"}}
+		exec("INSERT INTO managed_groups(chat,rules) VALUES(-88882,?)", encode(cfg))
+		u := Update{ID: 88001, Message: &Message{ID: 781, Date: now(), Topic: 42, Chat: Chat{ID: -88882, Type: "supergroup"}, From: User{ID: 888}, Text: "个人内容，哪里看群规"}}
+		s.observe = true
+		ingest(u)
+		s.observe = false
+		if count("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='keyword'") != 0 {
+			t.Fatal("observation triggered keyword")
+		}
+		must(t, s.ingest(ctx, []Update{u, u}))
+		if count("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='keyword' AND payload NOT LIKE '%个人内容%' AND payload NOT LIKE '%详情%'") != 1 {
+			t.Fatal("duplicate or sensitive job")
+		}
+		drain()
+		ingest(u)
+		u.ID++
+		must(t, s.ingest(ctx, []Update{u}))
+		exec("UPDATE managed_groups SET rules=? WHERE chat=-88882", encode(defaults()))
+		drain()
+		if count("SELECT COUNT(*) FROM message_deliveries WHERE chat=-88882 AND status='sent'") != 1 ||
+			count("SELECT COUNT(*) FROM members WHERE chat=-88882") != 0 {
+			t.Fatal("unexpected delivery or state change")
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		if len(keywordReplies) != 1 {
+			t.Fatal("expected one keyword reply")
+		}
+		p := keywordReplies[0]
+		if p["chat_id"] != float64(-88882) || p["message_thread_id"] != float64(42) ||
+			p["parse_mode"] != nil || encode(p["reply_parameters"]) != `{"message_id":781}` {
+			t.Fatal(p)
+		}
+	})
 	request("POST", "logout", "{}", auth.CSRF, 200)
 	request("GET", "overview", "", "", 401)
 	if os.Getenv("CHECK_UI") == "1" {

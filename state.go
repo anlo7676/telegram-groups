@@ -15,16 +15,18 @@ import (
 var errConflict = errors.New("权限或执行结果不确定，需人工复核")
 
 type Rules struct {
-	Delete     bool   `json:"delete"`
-	Mute       bool   `json:"mute"`
-	SelfUnmute bool   `json:"self_unmute"`
-	Verify     bool   `json:"verify"`
-	Default    int    `json:"default_minutes"`
-	Max        int    `json:"max_minutes"`
-	Minutes    int    `json:"verify_minutes"`
-	Attempts   int    `json:"attempts"`
-	Failure    string `json:"failure"`
-	Cooldown   int    `json:"cooldown_minutes"`
+	KeywordEnabled bool          `json:"keyword_enabled,omitempty"`
+	Keywords       []KeywordRule `json:"keywords,omitempty"`
+	Delete         bool          `json:"delete"`
+	Mute           bool          `json:"mute"`
+	SelfUnmute     bool          `json:"self_unmute"`
+	Verify         bool          `json:"verify"`
+	Default        int           `json:"default_minutes"`
+	Max            int           `json:"max_minutes"`
+	Minutes        int           `json:"verify_minutes"`
+	Attempts       int           `json:"attempts"`
+	Failure        string        `json:"failure"`
+	Cooldown       int           `json:"cooldown_minutes"`
 }
 
 func defaults() Rules {
@@ -91,6 +93,9 @@ func (m State) save(t *sql.Tx) error {
 	if sid == "" {
 		return err
 	}
+	// A verification snapshot does not need the group's auto-replies.
+	m.Policy.Keywords = nil
+	m.Policy.KeywordEnabled = false
 	_, err = t.Exec(`INSERT INTO verification_sessions (sid,chat,uid,policy,deadline,cooldown,attempts,question,prompt,notice)
  VALUES(?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE deadline=?,cooldown=?,attempts=?,question=?,prompt=?,notice=?`, sid, m.Chat, m.UID, encode(m.Policy), m.Deadline, m.Cooldown, m.Attempts, m.Question, m.Prompt, m.Notice, m.Deadline, m.Cooldown, m.Attempts, m.Question, m.Prompt, m.Notice)
 	if err != nil || m.Prompt == 0 {
@@ -290,7 +295,7 @@ func (x *task) process() error {
 		case "join":
 			x.Kind = "seen_join"
 			return nil
-		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute":
+		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword":
 			return nil
 		case "menu":
 			if group.ActiveAfter < 0 {
@@ -299,6 +304,16 @@ func (x *task) process() error {
 		}
 	}
 	switch x.Kind {
+	case "keyword":
+		if !x.rules.KeywordEnabled || x.Date < now()-keywordMaxAge {
+			return nil
+		}
+		for _, k := range x.rules.Keywords {
+			if digest(encode(k)) == x.Arg {
+				return x.deliverText(k.Reply)
+			}
+		}
+		return nil
 	case "menu":
 		return x.menu()
 	case "help":

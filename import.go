@@ -74,7 +74,7 @@ func importLegacy(ctx context.Context, db *sql.DB, input io.Reader, commit bool)
 			if v.Type == "group" && (v.Rules.Mute || v.Rules.Verify) {
 				return fmt.Errorf("unsupported basic group rules: %d", v.Chat)
 			}
-			if v.Chat >= 0 || !v.Rules.valid() || (v.Type != "group" && v.Type != "supergroup") {
+			if v.Chat >= 0 || !v.Rules.valid() || v.Rules.validateKeywords() != nil || (v.Type != "group" && v.Type != "supergroup") {
 				return errConflict
 			}
 			if _, err = t.Exec("INSERT INTO bot_chats(chat,title,kind) VALUES(?,?,?) ON DUPLICATE KEY UPDATE kind=?", v.Chat, v.Title, v.Type, v.Type); err != nil {

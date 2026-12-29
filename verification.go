@@ -287,12 +287,19 @@ func mention(m *State) string {
 	return fmt.Sprintf("<a href=\"tg://user?id=%d\">%s</a>", m.UID, html.EscapeString(name))
 }
 func (x *task) deliver() error {
-	p := Params{"chat_id": x.Chat, "text": x.Arg}
+	return x.deliverText(x.Arg)
+}
+
+func (x *task) deliverText(text string) error {
+	p := Params{"chat_id": x.Chat, "text": text}
 	if x.Topic > 0 && x.Chat < 0 {
 		p["message_thread_id"] = x.Topic
 	}
 	m := &x.m
 	switch x.Kind {
+	case "keyword":
+		p["reply_parameters"] = Params{"message_id": x.Msg}
+		p["link_preview_options"] = Params{"is_disabled": true}
 	case "private":
 		p["chat_id"] = x.UID
 		delete(p, "message_thread_id")

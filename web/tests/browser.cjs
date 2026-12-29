@@ -64,6 +64,9 @@ const { chromium } = require("playwright-core");
         await box.locator(".el-button--primary").click();
         const save=page.getByRole("button", {name:"保存规则"});
         await save.waitFor();
+        await page.locator(".el-dialog .el-switch").first().click();
+        await page.getByPlaceholder("关键词，如 群规").fill("群规");
+        await page.getByPlaceholder("回复内容（纯文本）").fill("请查看置顶");
         const result=page.waitForResponse(r=>r.url().endsWith("/api/save"));
         await save.click();
         const response=await result;
@@ -72,6 +75,10 @@ const { chromium } = require("playwright-core");
         await page.getByRole("button", { name: "按 ID 配置" }).click();
         await box.locator("input").fill("-1");
         await box.locator(".el-button--primary").click();
+        await page.getByPlaceholder("关键词，如 群规").waitFor();
+        if (await page.getByPlaceholder("回复内容（纯文本）").inputValue() !== "请查看置顶")
+          throw Error("keyword reply not persisted");
+        await page.locator(".el-dialog .el-switch").first().click();
         let saves = 0;
         await page.route("**/api/save", (route) => {
           saves++;

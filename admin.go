@@ -171,7 +171,11 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
-			r.Body = http.MaxBytesReader(w, r.Body, 8192)
+			limit := int64(8192)
+			if r.URL.Path == "/api/save" {
+				limit = 64 << 10
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, limit)
 			next.ServeHTTP(w, r)
 		})
 	})
@@ -281,6 +285,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 		var offline bool
 		var reviewID int64
 		if action == "save" {
+			if err := p.Rules.validateKeywords(); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
 			if p.Chat >= 0 || !p.Rules.valid() || p.Rules.SelfUnmute && !p.Rules.Mute {
 				http.Error(w, "配置超出范围或群 ID 无效", 400)
 				return
@@ -297,7 +305,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "暂时无法核对机器人权限，未修改群规则，请稍后重试", 503)
 				return
 			}
-			if offline && (p.Rules.Verify || p.Rules.Mute || p.Rules.Delete) ||
+			if offline && (p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
 				p.Rules.Delete && !me.can(true, c.Type == "group") ||
 				(p.Rules.Verify || p.Rules.Mute) && (c.Type != "supergroup" || !me.can(false, false)) {
 				http.Error(w, "群类型不支持或机器人权限不足", 400)

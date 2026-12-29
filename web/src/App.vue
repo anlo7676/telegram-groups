@@ -85,6 +85,7 @@ const labels: Row = {
   answer: "答题",
   cleanup: "消息清理",
   welcome: "欢迎消息",
+  keyword: "关键词回复",
   mute: "禁言",
   unmute: "解除禁言",
   self_unmute: "自助解禁",
@@ -207,11 +208,32 @@ function addGroup() {
 }
 function edit(row: Row) {
   target.value = row;
-  rule.value = { ...(row.rules || session.value.defaults) };
+  const source = row.rules || session.value.defaults;
+  rule.value = {
+    ...source,
+    keyword_enabled: !!source.keyword_enabled,
+    keywords: (source.keywords || []).map((k: Row) => ({ ...k })),
+  };
   modal.value = true;
+}
+function addKeyword() {
+  rule.value.keywords.push({ mode: "exact", word: "", reply: "" });
 }
 function save() {
   run(async () => {
+    if (rule.value.keyword_enabled && !rule.value.keywords.length)
+      throw Error("请添加关键词规则，或关闭关键词回复");
+    const seen = new Set<string>();
+    const keywords = rule.value.keywords.filter((k: Row) =>
+      rule.value.keyword_enabled || k.word.trim() || k.reply.trim());
+    for (const [index, k] of keywords.entries()) {
+      const word = k.word.trim();
+      if (!word || word.startsWith("/") || !k.reply.trim())
+        throw Error(`请填写第 ${index + 1} 条关键词和回复，关键词不能以 / 开头`);
+      const key = k.mode + ":" + word.toLowerCase();
+      if (seen.has(key)) throw Error(`第 ${index + 1} 条关键词重复`);
+      seen.add(key);
+    }
     if (rule.value.self_unmute && !target.value.rules?.self_unmute)
       await ElMessageBox.confirm(
         "开启后，被其他管理员禁言的成员答题通过即可恢复群组默认权限，其他个人限制也会解除。确认开启？",
@@ -222,7 +244,7 @@ function save() {
         `将取消本群 ${target.value.pending} 个待验证会话，在线时会核对后解除验证限制。手动禁言仍然有效。`,
         "关闭验证",
       );
-    const payload = { chat: target.value.chat, rules: { ...rule.value }, confirmPending: Number(target.value.pending || 0) };
+    const payload = { chat: target.value.chat, rules: { ...rule.value, keywords }, confirmPending: Number(target.value.pending || 0) };
     let result = await api("save", payload);
     if (result?.confirmOffline) {
       await ElMessageBox.confirm(
@@ -461,7 +483,7 @@ onMounted(async () => {
           <el-table-column v-if="tab === 'groups'" label="规则" min-width="170"
             ><template #default="{ row }">{{
               row.rules
-                ? ["verify", "mute", "self_unmute", "delete"]
+                ? ["verify", "mute", "self_unmute", "delete", "keyword_enabled"]
                     .filter((k) => row.rules[k])
                     .map(
                       (k) =>
@@ -471,6 +493,7 @@ onMounted(async () => {
                             mute: "禁言",
                             self_unmute: "自助解禁",
                             delete: "删帖",
+                            keyword_enabled: "关键词回复",
                           }) as Row
                         )[k],
                     )
@@ -529,6 +552,27 @@ onMounted(async () => {
       width="min(92vw,490px)"
     >
       <el-form label-width="150px" label-position="left">
+        <el-form-item label="关键词回复">
+          <el-switch v-model="rule.keyword_enabled" aria-label="关键词回复"
+            @change="rule.keyword_enabled && !rule.keywords.length && addKeyword()" />
+          <small v-if="!rule.keyword_enabled && rule.keywords?.length">已暂停，保留 {{ rule.keywords.length }} 条规则</small>
+        </el-form-item>
+        <div v-if="rule.keyword_enabled || rule.keywords?.length" class="keywords">
+          <small>忽略大小写和首尾空格。精确匹配优先，否则按顺序回复第一条包含匹配。</small>
+          <div v-for="(item, i) in rule.keywords" :key="i" class="keyword-row">
+            <el-select v-model="item.mode" aria-label="匹配方式">
+              <el-option label="精确匹配" value="exact" />
+              <el-option label="包含匹配" value="contains" />
+            </el-select>
+            <el-input v-model="item.word" placeholder="关键词，如 群规" maxlength="64" />
+            <el-button link type="danger" @click="rule.keywords.splice(i, 1)">删除</el-button>
+            <el-input v-model="item.reply" type="textarea" placeholder="回复内容（纯文本）"
+              :autosize="{ minRows: 2, maxRows: 5 }" maxlength="500" show-word-limit />
+          </div>
+          <el-button link type="primary" :disabled="rule.keywords.length >= 10" @click="addKeyword">
+            ＋ 添加规则（{{ rule.keywords.length }}/10）
+          </el-button>
+        </div>
         <el-form-item label="允许管理员删帖"
           ><el-switch v-model="rule.delete"
         /></el-form-item>
@@ -581,6 +625,19 @@ onMounted(async () => {
   </div>
 </template>
 <style>
+.keywords {
+  margin: -8px 0 20px;
+  color: #52667a;
+}
+.keyword-row {
+  display: grid;
+  grid-template-columns: 112px minmax(0, 1fr) auto;
+  gap: 8px;
+  margin: 12px 0;
+}
+.keyword-row .el-textarea {
+  grid-column: 1 / -1;
+}
 :root {
   font:
     15px/1.55 system-ui,

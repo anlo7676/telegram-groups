@@ -61,9 +61,27 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			return err
 		}
 		var next int64
+		keywords := make(map[int64]Rules)
 		for _, u := range list {
 			next = max(next, u.ID+1)
 			chat, state, e := normalize(u, s.bot)
+			if !s.observe && e.Kind == "" && keywordCandidate(u.Message) {
+				r, ok := keywords[chat.ID]
+				if !ok {
+					var raw []byte
+					err := t.QueryRowContext(ctx, "SELECT rules FROM managed_groups WHERE chat=? AND active_after>=0", chat.ID).Scan(&raw)
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					if err == nil && json.Unmarshal(raw, &r) != nil {
+						r = Rules{}
+					}
+					keywords[chat.ID] = r
+				}
+				if k := r.matchKeyword(u.Message.Text); k != nil {
+					e.Kind, e.Msg, e.Arg = "keyword", u.Message.ID, digest(encode(k))
+				}
+			}
 			// Only actions and bot membership changes require a replay guard.
 			// Other messages can still discover a group and advance the cursor.
 			if e.Kind != "" || u.Me != nil {
