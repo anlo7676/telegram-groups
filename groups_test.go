@@ -17,6 +17,10 @@ import (
 	"testing"
 )
 
+func (s *Service) list(r *http.Request) ([]Params, error) {
+	return s.scopedList(r, access{role: "owner"})
+}
+
 func TestCommands(t *testing.T) {
 	bot := User{ID: 99, Username: "ControlBot"}
 	for _, c := range []struct{ msg, want string }{
@@ -134,7 +138,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("member_profiles activity invitations alerts rule_history tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -519,7 +523,7 @@ func TestMySQL(t *testing.T) {
 	drain()
 	// Exercise the embedded UI and real cookie and CSRF checks.
 	salt := []byte("0123456789abcdef")
-	exec("INSERT INTO admin_users(username,salt,hash) VALUES('qa',?,?)", salt, password([]byte("local password"), salt))
+	exec("INSERT INTO admin_users(username,salt,hash,access_role) VALUES('qa',?,?,'owner')", salt, password([]byte("local password"), salt))
 	h := s.routes(assets)
 	var cookie *http.Cookie
 	request := func(method, path, body, csrf string, status int) string {
@@ -730,6 +734,7 @@ func TestMySQL(t *testing.T) {
 		count("SELECT COUNT(*) FROM members WHERE chat=-704 AND uid=705 AND phase='passed' AND sid=''") != 1 {
 		t.Error("review after reactivation did not respect earlier verification")
 	}
+	t.Run("access", func(t *testing.T) { testAccess(t, s, db, request, auth.CSRF, ingest) })
 	t.Run("community", func(t *testing.T) { s.last.Store(now()); testCommunity(t, s, db, ingest, drain) })
 	t.Run("moderation", func(t *testing.T) {
 		cfg := defaults()

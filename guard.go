@@ -11,6 +11,11 @@ import (
 )
 
 type Guard struct {
+	FloodAction                                                      string
+	NightStart, NightEnd, NewHours                                   int
+	BlockMedia                                                       string
+	AI, StrictLift, CleanService                                     bool
+	Stats                                                            bool
 	Tools, GlobalBan, Emergency                                      bool
 	WarnDays, AlertAt, RaidAt, RaidMinutes                           int
 	Steps, RulesText                                                 string
@@ -20,16 +25,34 @@ type Guard struct {
 }
 type groupFilter struct {
 	keywordMatcher
-	guard Guard
-	after int64
+	guard    Guard
+	after    int64
+	commands map[string]string
 }
 
 func (g Guard) enabled() bool { return g.Action != "" }
+func (g Guard) uses(action string) bool {
+	return g.enabled() && (g.Action == action || g.FloodAction == action)
+}
+func (g Guard) decision(reason string) string {
+	switch reason {
+	case "发言过快", "重复消息", "媒体刷屏", "贴纸刷屏", "链接刷屏", "多人重复":
+		if g.FloodAction != "" {
+			return g.FloodAction
+		}
+	}
+	return g.Action
+}
 func (g Guard) valid() bool {
-	switch g.Action {
-	case "", "log", "delete", "review", "warn", "mute", "kick", "ban", "steps":
-	default:
+	if g.NewHours < 0 || g.NewHours > 168 || g.NightStart < 0 || g.NightEnd < 0 || g.NightStart > 23 || g.NightEnd > 23 || len(g.BlockMedia) > 160 {
 		return false
+	}
+	for _, op := range []string{g.Action, g.FloodAction} {
+		switch op {
+		case "", "log", "delete", "review", "warn", "mute", "kick", "ban", "steps":
+		default:
+			return false
+		}
 	}
 	for _, v := range []int{g.Flood, g.Repeat, g.Cross, g.Media, g.Stickers, g.LinkLimit, g.Tags} {
 		if v < 0 || v > 500 {
@@ -113,6 +136,13 @@ func (g Guard) content(m *Message) (string, bool) {
 }
 func (g Guard) inspect(t *sql.Tx, m *Message, edited bool) (string, error) {
 	reason, link := g.content(m)
+	if reason == "" {
+		var err error
+		reason, err = g.extraCheck(t, m, link)
+		if err != nil {
+			return "", err
+		}
+	}
 	if edited || g.Flood+g.Repeat+g.Media+g.Stickers+g.LinkLimit+g.Cross == 0 {
 		return reason, nil
 	}
@@ -182,6 +212,19 @@ func (x *task) guardAction() error {
 	} else if policy == "white" || policy == "filter" {
 		return nil
 	}
+	g.Action = g.decision(x.Arg)
+	if x.Op == "ai" {
+		text, ok := x.keywordReplies.Load(x.ReplyKey)
+		if !ok || !g.AI {
+			return nil
+		}
+		flagged, err := classify(x.ctx, text.(string))
+		if err != nil || !flagged {
+			return err
+		}
+		g.Action = "review"
+		x.Arg = "本机分类器建议复核"
+	}
 	res, err := x.db.ExecContext(x.ctx, "INSERT IGNORE INTO guard_hits VALUES(?,?,?,?,?,?,?)", x.ID, x.Chat, x.Msg, x.UID, x.Arg, g.Action, now())
 	if err != nil {
 		return err
@@ -238,6 +281,7 @@ func (s *Service) maintenance(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			s.monitor(ctx)
 			rows, err := s.db.QueryContext(ctx, "SELECT chat,rules FROM managed_groups WHERE active_after>=0")
 			if err != nil {
 				continue

@@ -14,6 +14,7 @@ import (
 )
 
 type Community struct {
+	Commands                               string
 	Admission                              string
 	Reports                                bool
 	LogChat                                int64
@@ -24,6 +25,9 @@ type Community struct {
 }
 
 func (c Community) valid() bool {
+	if _, err := customCommands(c.Commands); err != nil {
+		return false
+	}
 	switch c.Admission {
 	case "", "manual", "quiz":
 	default:
@@ -131,7 +135,7 @@ func (x *task) communityTask() error {
 				return err
 			}
 			if exists {
-				x.follow = append(x.follow, Event{Kind: "plain", Chat: c.LogChat, Arg: fmt.Sprintf("群 %d 有新工单 #%d（%s），请在管理后台核对。", x.Chat, x.Generation, x.Op)})
+				x.follow = append(x.follow, Event{Kind: "ticket_notice", Chat: x.Chat, UID: x.UID, Op: x.Op, Msg: x.Msg, Generation: x.Generation, Date: now(), Other: c.LogChat})
 			}
 		}
 		if x.Op == "appeal" {
@@ -207,6 +211,10 @@ func (x *task) communityTask() error {
 	return x.send(method, Params{"chat_id": x.Chat, "user_id": x.UID}, nil)
 }
 func (x *task) finishCommunity(t *sql.Tx) error {
+	if x.Kind == "ticket_notice" && x.delivery > 0 {
+		_, err := t.Exec("UPDATE tickets SET notice=?,notified_chat=? WHERE id=? AND chat=?", x.delivery, x.Other, x.Generation, x.Chat)
+		return err
+	}
 	if x.Kind == "application" && x.delivery > 0 {
 		_, err := t.Exec("UPDATE applications SET prompt=? WHERE sid=? AND status='open'", x.delivery, x.SID)
 		return err

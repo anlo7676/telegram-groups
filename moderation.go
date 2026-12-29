@@ -82,7 +82,7 @@ func (x *task) joinPolicy() (bool, error) {
 		x.m.Phase = "passed"
 		return true, nil
 	}
-	if g.AlertAt > 0 || g.RaidAt > 0 {
+	if g.AlertAt > 0 || g.RaidAt > 0 || g.NewHours > 0 {
 		if _, err = x.db.ExecContext(x.ctx, "INSERT IGNORE INTO arrivals VALUES(?,?,?,?)", x.Chat, x.Seq, x.UID, x.Date); err != nil {
 			return false, err
 		}

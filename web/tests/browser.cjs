@@ -17,6 +17,14 @@ const { chromium } = require("playwright-core");
     await page.getByRole("button", { name: "登录" }).click();
     await page.locator("article").first().waitFor();
     for (const name of [
+      "入群申请",
+      "举报申诉",
+      "成员增长与活跃",
+      "发言排行",
+      "邀请统计",
+      "违规统计",
+      "运行告警",
+      "规则历史",
       "群组管理",
       "成员管理",
       "任务队列",
@@ -34,18 +42,31 @@ const { chromium } = require("playwright-core");
           if (!body.version || body.id) throw Error("missing member version");
           await route.fulfill({ json: { job: 101 } });
         });
-        await page.route("**/api/review-status?id=101", route =>
-          route.fulfill({ json: { status: "done", note: "" } }));
+        await page.route("**/api/review-status?id=101", (route) =>
+          route.fulfill({ json: { status: "done", note: "" } }),
+        );
         await page.getByRole("button", { name: "重新核对" }).first().click();
         await page.locator(".el-message-box .el-button--primary").click();
         await page.getByText("成员核对完成").waitFor();
-        await page.locator("header .el-button:first-child:not(.is-loading)").first().waitFor();
+        await page
+          .locator("header .el-button:first-child:not(.is-loading)")
+          .first()
+          .waitFor();
       }
       if (name === "任务队列") {
-        await page.getByRole("button", { name: "仅关闭任务记录" }).first().click();
+        await page
+          .getByRole("button", { name: "仅关闭任务记录" })
+          .first()
+          .click();
         await page.getByText(/不会重放操作、解除限制/).waitFor();
-        await page.route("**/api/jobs?*", route => route.fulfill({ status: 503 }), { times: 1 });
-        const closed = page.waitForResponse(r => r.url().endsWith("/api/close"));
+        await page.route(
+          "**/api/jobs?*",
+          (route) => route.fulfill({ status: 503 }),
+          { times: 1 },
+        );
+        const closed = page.waitForResponse((r) =>
+          r.url().endsWith("/api/close"),
+        );
         await page.locator(".el-message-box .el-button--primary").click();
         if (!(await closed).ok()) throw Error("close failed");
         await page.getByText("已关闭任务记录").waitFor();
@@ -58,44 +79,59 @@ const { chromium } = require("playwright-core");
           .click();
         await page.getByText("保存规则").waitFor();
         await page.getByText("取消", { exact: true }).click();
-        await page.getByRole("button", {name:"按 ID 配置"}).click();
-        const box=page.locator(".el-message-box");
+        await page.getByRole("button", { name: "按 ID 配置" }).click();
+        const box = page.locator(".el-message-box");
         await box.locator("input").fill("-1");
         await box.locator(".el-button--primary").click();
-        const save=page.getByRole("button", {name:"保存规则"});
+        const save = page.getByRole("button", { name: "保存规则" });
         await save.waitFor();
         await page.getByText("入群申请、举报与公告").click();
         await page.getByPlaceholder("自定义欢迎消息").fill("你好 {name}");
         await page.locator(".el-dialog .el-switch").first().click();
         await page.getByPlaceholder("关键词，如 群规").fill("群规");
         await page.getByPlaceholder("回复内容（纯文本）").fill("请查看置顶");
-        await page.getByRole("button", {name:/添加规则/}).click();
+        await page.getByRole("button", { name: /添加规则/ }).click();
         const second = page.locator(".keyword-row").nth(1);
         await second.locator(".el-select").click();
-        await page.getByRole("option", {name:"正则匹配"}).click();
+        await page.getByRole("option", { name: "正则匹配" }).click();
         await second.getByPlaceholder("如 ^查询(.+)$").fill("^查询(.+)$");
         await second.getByPlaceholder("回复内容（纯文本）").fill("编号 $1");
         const sample = page.getByPlaceholder("输入测试消息，不会发送到群里");
         await sample.fill("查询AbC");
-        await page.getByRole("button", {name:"测试匹配"}).click();
+        await page.getByRole("button", { name: "测试匹配" }).click();
         await page.getByText("命中第 2 条规则").waitFor();
-        await page.getByText("编号 AbC", {exact:true}).waitFor();
+        await page.getByText("编号 AbC", { exact: true }).waitFor();
         await sample.fill("无匹配");
-        await page.getByText("编号 AbC", {exact:true}).waitFor({state:"hidden"});
-        await page.getByRole("button", {name:"测试匹配"}).click();
+        await page
+          .getByText("编号 AbC", { exact: true })
+          .waitFor({ state: "hidden" });
+        await page.getByRole("button", { name: "测试匹配" }).click();
         await page.getByText("未匹配到规则").waitFor();
-        const result=page.waitForResponse(r=>r.url().endsWith("/api/save"));
+        const result = page.waitForResponse((r) =>
+          r.url().endsWith("/api/save"),
+        );
         await save.click();
-        const response=await result;
-        if(!response.ok())throw Error("rules save failed: "+await response.text());
+        const response = await result;
+        if (!response.ok())
+          throw Error("rules save failed: " + (await response.text()));
         await page.getByText("群规则已保存").waitFor();
         await page.getByRole("button", { name: "按 ID 配置" }).click();
         await box.locator("input").fill("-1");
         await box.locator(".el-button--primary").click();
         await page.getByPlaceholder("关键词，如 群规").waitFor();
-        if(await page.getByPlaceholder("自定义欢迎消息").inputValue()!=="你好 {name}") throw Error("welcome not saved");
-        if (await page.getByPlaceholder("回复内容（纯文本）").first().inputValue() !== "请查看置顶" ||
-            await second.getByPlaceholder("如 ^查询(.+)$").inputValue() !== "^查询(.+)$")
+        if (
+          (await page.getByPlaceholder("自定义欢迎消息").inputValue()) !==
+          "你好 {name}"
+        )
+          throw Error("welcome not saved");
+        if (
+          (await page
+            .getByPlaceholder("回复内容（纯文本）")
+            .first()
+            .inputValue()) !== "请查看置顶" ||
+          (await second.getByPlaceholder("如 ^查询(.+)$").inputValue()) !==
+            "^查询(.+)$"
+        )
           throw Error("keyword reply not persisted");
         await page.locator(".el-dialog .el-switch").first().click();
         let saves = 0;

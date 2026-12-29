@@ -9,6 +9,24 @@ import (
 	"encoding/json"
 )
 
+type AccessList struct {
+	Chat    int64
+	Uid     int64
+	Policy  string
+	Reason  string
+	Expires int64
+}
+
+type Activity struct {
+	Chat       int64
+	DayID      int32
+	Uid        int64
+	Messages   int32
+	Joins      int32
+	Departures int32
+	Passes     int32
+}
+
 type AdminSession struct {
 	Digest   string
 	Username string
@@ -17,11 +35,46 @@ type AdminSession struct {
 }
 
 type AdminUser struct {
-	Username string
-	Salt     []byte
-	Hash     []byte
-	Totp     string
-	LastStep int64
+	Username   string
+	Salt       []byte
+	Hash       []byte
+	Totp       string
+	LastStep   int64
+	AccessRole string
+	ScopeIds   json.RawMessage
+}
+
+type Alert struct {
+	ID      int64
+	Chat    int64
+	Reason  string
+	Created int64
+}
+
+type AnnouncementSlot struct {
+	Chat int64
+	Slot int64
+}
+
+type Application struct {
+	Chat       int64
+	Uid        int64
+	Seq        int64
+	Contact    int64
+	Processing int64
+	Sid        string
+	Question   string
+	Prompt     int64
+	Created    int64
+	Deadline   int64
+	Status     string
+}
+
+type Arrival struct {
+	Chat  int64
+	Seq   int64
+	Uid   int64
+	Stamp int64
 }
 
 type AuditLog struct {
@@ -61,6 +114,23 @@ type ExternalMute struct {
 	Approved bool
 }
 
+type GuardHit struct {
+	Job      int64
+	Chat     int64
+	Msg      int64
+	Uid      int64
+	Reason   string
+	Decision string
+	Created  int64
+}
+
+type Invitation struct {
+	Chat   int64
+	DayID  int32
+	Source string
+	Joins  int32
+}
+
 type ManagedGroup struct {
 	Chat        int64
 	Rules       json.RawMessage
@@ -83,6 +153,23 @@ type Member struct {
 	CommandSeq  int64
 	Revision    int64
 	NeedsReview sql.NullInt16
+}
+
+type MemberCheck struct {
+	Chat     int64
+	Uid      int64
+	Username string
+	Live     string
+	Reason   string
+	Checked  int64
+}
+
+type MemberProfile struct {
+	Chat       int64
+	Uid        int64
+	JoinedAt   int64
+	VerifiedAt int64
+	Handle     string
 }
 
 type MessageDelivery struct {
@@ -115,6 +202,27 @@ type PollingState struct {
 	LastOk int64
 }
 
+type Raid struct {
+	Chat    int64
+	LevelNo int32
+	Expires int64
+}
+
+type ReplyLimit struct {
+	Chat   int64
+	Uid    int64
+	RuleID string
+	Stamp  int64
+}
+
+type RuleHistory struct {
+	ID       int64
+	Chat     int64
+	Username string
+	Rules    json.RawMessage
+	Created  int64
+}
+
 type ScheduledJob struct {
 	ID          int64
 	Chat        int64
@@ -141,6 +249,31 @@ type TelegramUpdate struct {
 	Received int64
 }
 
+type Ticket struct {
+	ID           int64
+	Chat         int64
+	Uid          int64
+	Actor        int64
+	Kind         string
+	Msg          int64
+	Detail       string
+	Status       string
+	Created      int64
+	Notice       int64
+	NotifiedChat int64
+}
+
+type Traffic struct {
+	Chat        int64
+	Msg         int64
+	Uid         int64
+	Topic       int64
+	Stamp       int64
+	Fingerprint string
+	Media       string
+	Link        bool
+}
+
 type VerificationPrompt struct {
 	Uid int64
 	Msg int64
@@ -160,4 +293,15 @@ type VerificationSession struct {
 	Notice           int64
 	Ended            int64
 	SubmissionFailed bool
+}
+
+type Warning struct {
+	Job     int64
+	Chat    int64
+	Uid     int64
+	Actor   int64
+	Reason  string
+	Created int64
+	Expires int64
+	Revoked bool
 }

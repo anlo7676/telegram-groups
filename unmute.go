@@ -201,6 +201,10 @@ func (x *task) liftExternal(a *appeal) error {
 	if err != nil {
 		return err
 	}
+	if a != nil && x.rules.Guard.StrictLift && live.Other {
+		x.add("private", 0, "存在自定义权限，需由管理员核对后解除。", 0)
+		return nil
+	}
 	if !live.muted() || (a != nil && live.Until != a.UntilTs) || (x.IntendedUntil == -1 && x.PreviousOwned != live.Until) {
 		if a == nil && live.Status == "member" {
 			x.dirty = true

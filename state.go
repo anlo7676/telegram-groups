@@ -153,6 +153,9 @@ func (x *task) finish() error {
 		if n, _ := res.RowsAffected(); n != 1 {
 			return errConflict
 		}
+		if err := x.activity(t); err != nil {
+			return err
+		}
 		if err := x.finishCommunity(t); err != nil {
 			return err
 		}
@@ -198,6 +201,9 @@ func (x *task) finish() error {
 	})
 }
 func (x *task) send(method string, p Params, out any) error {
+	if err := x.pace(method, p); err != nil {
+		return err
+	}
 	isMenu := method == "setMyCommands" || method == "deleteMyCommands"
 	err := transact(x.ctx, x.db, func(t *sql.Tx) error {
 		if err := x.fence(x.ctx, t); err != nil {
@@ -322,7 +328,7 @@ func (x *task) process() error {
 		case "join":
 			x.Kind = "seen_join"
 			return nil
-		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard", "mod", "penalty", "case_action", "application", "ticket", "decision", "bulletin", "farewell":
+		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard", "mod", "penalty", "ticket_notice", "ticket_click", "custom", "clean_event", "case_action", "application", "ticket", "decision", "bulletin", "farewell":
 			return nil
 		case "menu":
 			if group.ActiveAfter < 0 {
@@ -331,6 +337,21 @@ func (x *task) process() error {
 		}
 	}
 	switch x.Kind {
+	case "ticket_notice":
+		return x.ticketNotice()
+	case "ticket_click":
+		return x.ticketClick()
+	case "custom":
+		cmds, err := customCommands(x.rules.Community.Commands)
+		if err != nil || cmds[x.Arg] == "" || x.Date < now()-120 || digest(cmds[x.Arg]) != x.Phase {
+			return nil
+		}
+		return x.deliverText(cmds[x.Arg])
+	case "clean_event":
+		if x.rules.Guard.CleanService && x.Date >= now()-120 {
+			return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
+		}
+		return nil
 	case "application", "decision", "ticket", "bulletin", "farewell":
 		return x.communityTask()
 	case "answer":
@@ -397,6 +418,12 @@ func (x *task) process() error {
 	x.m, err = x.state(x.ctx, x.Chat, x.UID)
 	if err != nil {
 		return err
+	}
+	if x.Kind == "batch" {
+		if group.ActiveAfter < 0 || group.ActiveAfter > 0 && x.Date <= group.ActiveAfter {
+			return nil
+		}
+		return x.batchAction()
 	}
 	if x.Kind == "case_action" {
 		if !x.rules.Community.Reports || x.Date < now()-120 || x.m.Stamp >= x.Generation {
@@ -622,7 +649,7 @@ func (x *task) move(t *sql.Tx) error {
 	if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
 		return err
 	}
-	for _, table := range []string{"tickets", "access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
+	for _, table := range []string{"member_profiles", "tickets", "access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
 		if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
 			return err
 		}

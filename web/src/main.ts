@@ -1,7 +1,8 @@
 import { createApp } from "vue";
 import App from "./App.vue";
 import {
-  ElAlert, ElCheckbox,
+  ElAlert,
+  ElCheckbox,
   ElButton,
   ElCard,
   ElDialog,
@@ -21,7 +22,8 @@ import {
 import "element-plus/dist/index.css";
 const app = createApp(App);
 for (const component of [
-  ElAlert, ElCheckbox,
+  ElAlert,
+  ElCheckbox,
   ElButton,
   ElCard,
   ElDialog,

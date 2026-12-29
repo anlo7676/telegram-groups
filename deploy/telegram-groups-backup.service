@@ -1,0 +1,13 @@
+[Unit]
+Description=Backup Telegram Groups and verify restore
+
+[Service]
+Type=oneshot
+User=telegram-backup
+EnvironmentFile=/etc/telegram-groups/backup.env
+ExecStart=/usr/local/bin/telegram-groups-backup
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/backups/telegram-groups

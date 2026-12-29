@@ -4,8 +4,20 @@ import { ElMessage, ElMessageBox } from "element-plus";
 type Row = Record<string, any>;
 const pages: Record<string, string> = {
   overview: "数据概览",
+  activity: "成员增长与活跃",
+  ranking: "发言排行",
+  invites: "邀请统计",
+  violations: "违规统计",
+  history: "规则历史",
+  alerts: "运行告警",
   groups: "群组管理",
-  applications:"入群申请",tickets:"举报申诉",members: "成员管理", hits:"违规记录", warnings:"违规警告",lists:"黑白名单",raids:"入群防护",
+  applications: "入群申请",
+  tickets: "举报申诉",
+  members: "成员管理",
+  hits: "违规记录",
+  warnings: "违规警告",
+  lists: "黑白名单",
+  raids: "入群防护",
   jobs: "任务队列",
   actions: "群管操作",
   deliveries: "消息投递",
@@ -15,7 +27,32 @@ const pages: Record<string, string> = {
 };
 const titles: Record<string, string> = {
   chat: "群 ID",
-  detail:"详情",deadline:"答题截止",uid: "成员 ID", live:"实时权限",reason:"原因",checked:"核对时间",decision:"策略",policy:"名单类型",expires:"到期时间",revoked:"已撤销",level_no:"防护等级",
+  access_role: "角色",
+  scope_ids: "授权群组",
+  messages: "消息数",
+  active_users: "活跃人数",
+  joins: "入群",
+  departures: "离群",
+  passes: "验证通过",
+  source: "邀请来源",
+  amount: "次数",
+  detail: "详情",
+  deadline: "答题截止",
+  uid: "成员 ID",
+  live: "实时权限",
+  reason: "原因",
+  checked: "核对时间",
+  joined_at: "入群时间",
+  verified_at: "通过时间",
+  remaining: "手动禁言剩余秒数",
+  restriction: "限制记录",
+  warn_count: "有效警告",
+  last_warning: "最近警告",
+  decision: "策略",
+  policy: "名单类型",
+  expires: "到期时间",
+  revoked: "已撤销",
+  level_no: "防护等级",
   name: "成员",
   title: "群名称",
   kind: "类型",
@@ -85,7 +122,29 @@ const labels: Row = {
   answer: "答题",
   cleanup: "消息清理",
   welcome: "欢迎消息",
-  processing:"已提交，请核对任务",open:"待处理",manual:"人工审核",approved:"已批准",declined:"已拒绝",approve:"审批中",decline:"拒绝中",report:"举报",appeal:"申诉",ticket:"工单通知",decision:"申请处理",application:"入群申请",bulletin:"定时消息",case_action:"工单操作",keyword: "关键词回复",guard:"消息审核",mod:"群管命令",penalty:"自动处罚",black:"黑名单",white:"白名单",filter:"免审核",verify:"免验证",scan:"成员巡检",
+  processing: "已提交，请核对任务",
+  open: "待处理",
+  manual: "人工审核",
+  approved: "已批准",
+  declined: "已拒绝",
+  approve: "审批中",
+  decline: "拒绝中",
+  report: "举报",
+  appeal: "申诉",
+  ticket: "工单通知",
+  decision: "申请处理",
+  application: "入群申请",
+  bulletin: "定时消息",
+  case_action: "工单操作",
+  keyword: "关键词回复",
+  guard: "消息审核",
+  mod: "群管命令",
+  penalty: "自动处罚",
+  black: "黑名单",
+  white: "白名单",
+  filter: "免审核",
+  verify: "免验证",
+  scan: "成员巡检",
   mute: "禁言",
   unmute: "解除禁言",
   self_unmute: "自助解禁",
@@ -105,30 +164,238 @@ const session = ref<Row>({}),
 const target = ref<Row>({}),
   rule = ref<Row>({}),
   search = ref("");
+const roleNames: Row = {
+  owner: "超级管理员",
+  manager: "群组管理员",
+  reviewer: "审核员",
+  viewer: "只读用户",
+};
+const manage = computed(
+  () =>
+    !session.value.observe && ["owner", "manager"].includes(session.value.role),
+);
+const reviewable = computed(
+  () => !session.value.observe && session.value.role !== "viewer",
+);
+const sections = computed(() =>
+  Object.entries({
+    工作台: ["overview", "groups", "members", "applications", "tickets"],
+    安全防护: ["hits", "warnings", "lists", "raids"],
+    统计分析: ["activity", "ranking", "invites", "violations"],
+    日志中心: [
+      "jobs",
+      "actions",
+      "deliveries",
+      "alerts",
+      "history",
+      "legacy",
+      "audit",
+    ],
+    管理: ["admins"],
+  })
+    .map(([name, keys]) => ({
+      name,
+      keys: keys.filter(
+        (key) =>
+          session.value.role === "owner" ||
+          !["legacy", "audit", "admins"].includes(key),
+      ),
+    }))
+    .filter((x) => x.keys.length),
+);
+const selected = ref<Row[]>([]);
+const grant = reactive({ user: "", role: "viewer", chats: "" });
+function changeRole() {
+  run(async () => {
+    const ids = grant.chats
+      .split(/[,，\s]+/)
+      .filter(Boolean)
+      .map(Number);
+    if (ids.some((id) => id >= 0 || !Number.isSafeInteger(id)))
+      throw Error("请填写完整的负数群 ID");
+    await ElMessageBox.confirm(
+      `将 ${grant.user} 设为${roleNames[grant.role]}，并立即注销其会话？`,
+      "变更授权",
+    );
+    await api("grant", { user: grant.user, policy: grant.role, ids });
+    await refreshAfterWrite();
+  });
+}
+function batch(policy: string) {
+  run(async () => {
+    const list = selected.value,
+      chat = list[0]?.chat;
+    if (!chat || list.some((r) => r.chat !== chat))
+      throw Error("请仅选择同一个群的成员");
+    await ElMessageBox.confirm(
+      `对群 ${chat} 的 ${list.length} 名成员执行 ${policy}？`,
+      "批量操作",
+    );
+    await api("batch", {
+      chat,
+      policy,
+      ids: list.map((r) => r.uid),
+      versions: Object.fromEntries(list.map((r) => [r.uid, String(r.version)])),
+    });
+    ElMessage.success("已提交，请在任务队列核对结果");
+    await refreshAfterWrite();
+  });
+}
+function exportRows() {
+  const data = JSON.stringify(
+    selected.value.length ? selected.value : shown.value,
+    null,
+    2,
+  );
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([data], { type: "application/json" }));
+  a.download = tab.value + ".json";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+function useRules(row: Row, copy = false) {
+  run(async () => {
+    const chat = copy
+      ? Number((await ElMessageBox.prompt("输入目标群 ID", "复制规则")).value)
+      : row.chat;
+    if (!Number.isSafeInteger(chat) || chat >= 0) throw Error("群 ID 无效");
+    const current = await api("inspect", { chat });
+    edit({ chat, ...current, rules: row.rules });
+    target.value = { ...current, chat };
+    ElMessage.info("已载入规则草稿，请逐项核对并保存");
+  });
+}
 const rows = computed<Row[]>(() => session.value.items || []);
-const query=ref("");
-const serverSearch=computed(()=>["members","groups","jobs","actions","audit","deliveries","hits"].includes(tab.value));
-const shown = computed(() => serverSearch.value?rows.value:
-  rows.value.filter((r) =>
-    JSON.stringify(r).toLowerCase().includes(search.value.toLowerCase()),
-  ),
+const query = ref("");
+const since = ref(""),
+  until = ref("");
+const rangePages = [
+  "members",
+  "jobs",
+  "hits",
+  "actions",
+  "audit",
+  "deliveries",
+  "warnings",
+  "alerts",
+  "history",
+  "tickets",
+  "applications",
+];
+function applyRange() {
+  run(() => load(tab.value, 1));
+}
+function distribute(row: Row) {
+  run(async () => {
+    const { value } = await ElMessageBox.prompt(
+      "输入目标群 ID，使用英文逗号分隔，最多 10 个。目标群将使用这套完整规则。",
+      "批量复制",
+    );
+    const ids = [...new Set(value.split(",").map(Number))] as number[];
+    if (
+      !ids.length ||
+      ids.length > 10 ||
+      ids.some((id) => !Number.isSafeInteger(id) || id >= 0 || id === row.chat)
+    )
+      throw Error("目标群 ID 有误");
+    for (const chat of ids) {
+      const current = await api("inspect", { chat });
+      if (!row.rules.verify && (current.pending > 0 || current.rules?.verify))
+        throw Error(`群 ${chat} 会关闭验证，请单独配置`);
+    }
+    await ElMessageBox.confirm(
+      `将覆盖 ${ids.join("、")} 的规则，包括自动处罚、通知和审批设置。确认继续？`,
+      "批量复制",
+    );
+    const ok: number[] = [],
+      failed: number[] = [];
+    for (const chat of ids) {
+      try {
+        const res = await api("save", {
+          chat,
+          rules: row.rules,
+          confirmPending: 0,
+        });
+        (res.confirmOffline ? failed : ok).push(chat);
+      } catch {
+        failed.push(chat);
+      }
+    }
+    await refreshAfterWrite();
+    await ElMessageBox.alert(
+      `已保存 ${ok.length} 个群。未保存：${failed.join("、") || "无"}`,
+      "批量结果",
+    );
+  });
+}
+const serverSearch = computed(() =>
+  [
+    "members",
+    "groups",
+    "jobs",
+    "actions",
+    "audit",
+    "deliveries",
+    "hits",
+  ].includes(tab.value),
+);
+const shown = computed(() =>
+  serverSearch.value
+    ? rows.value
+    : rows.value.filter((r) =>
+        JSON.stringify(r).toLowerCase().includes(search.value.toLowerCase()),
+      ),
 );
 const fields = computed(() =>
-  Object.keys(rows.value[0] || {}).filter((k) => !["rules","version"].includes(k)),
+  Object.keys(rows.value[0] || {}).filter(
+    (k) => !["rules", "version"].includes(k),
+  ),
 );
 const metrics = computed(() => Object.entries(rows.value[0] || {}));
 const fmt = (key: string, value: any) =>
-  key === "intended_until" ? (value == null ? "—" : Number(value) === -1 ? "解除限制" : Number(value) === 0 ? "长期限制" : new Date(Number(value)*1000).toLocaleString()) :
-  key === "delivery" && value === "pending" ? "待投递" :
-  ["expires","checked","due", "stamp", "manual_until", "created"].includes(key)
-    ? value
-      ? new Date(Number(value) * 1000).toLocaleString()
-      : "—"
-    : ["kind", "action", "result", "delivery", "status", "phase", "review_from", "state"].includes(key)
-      ? (labels[value] ?? value)
-      : value;
+  key === "intended_until"
+    ? value == null
+      ? "—"
+      : Number(value) === -1
+        ? "解除限制"
+        : Number(value) === 0
+          ? "长期限制"
+          : new Date(Number(value) * 1000).toLocaleString()
+    : key === "delivery" && value === "pending"
+      ? "待投递"
+      : [
+            "expires",
+            "checked",
+            "joined_at",
+            "verified_at",
+            "last_warning",
+            "due",
+            "stamp",
+            "manual_until",
+            "created",
+          ].includes(key)
+        ? value
+          ? new Date(Number(value) * 1000).toLocaleString()
+          : "—"
+        : [
+              "kind",
+              "action",
+              "result",
+              "delivery",
+              "status",
+              "phase",
+              "review_from",
+              "state",
+            ].includes(key)
+          ? (labels[value] ?? value)
+          : value;
 class ApiError extends Error {
-  constructor(readonly status: number, message: string) { super(message); }
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
 }
 async function api(path: string, data?: Row) {
   const res = await fetch("/api/" + path, {
@@ -139,7 +406,10 @@ async function api(path: string, data?: Row) {
     },
     body: data ? JSON.stringify(data) : undefined,
   });
-  if (res.status === 401) { session.value = {}; modal.value = false; }
+  if (res.status === 401) {
+    session.value = {};
+    modal.value = false;
+  }
   if (res.status === 412 && path === "save") return { confirmOffline: true };
   if (!res.ok) throw new ApiError(res.status, await res.text());
   return res.json();
@@ -161,24 +431,41 @@ async function load(name = tab.value, n = page.value) {
   if (["jobs", "members"].includes(name) && n > 1) {
     if (n > page.value) {
       const last = rows.value.at(-1)!;
-      cursors[n] = JSON.stringify(name === "jobs"
-        ? [Number(last.status === "review"), last.id]
-        : [Number(last.phase === "review"), last.stamp, last.chat, last.uid]);
+      cursors[n] = JSON.stringify(
+        name === "jobs"
+          ? [Number(last.status === "review"), last.id]
+          : [Number(last.phase === "review"), last.stamp, last.chat, last.uid],
+      );
     }
     before = "&before=" + encodeURIComponent(cursors[n]);
   }
-  const q=name===tab.value?query.value:"";
- const data = await api(name + "?page=" + n + before + "&q="+encodeURIComponent(q));
- query.value=q;
+  const q = name === tab.value ? query.value : "";
+  if (name !== tab.value) {
+    since.value = "";
+    until.value = "";
+  }
+  const range =
+    (since.value
+      ? "&since=" + Math.floor(Date.parse(since.value) / 1000)
+      : "") +
+    (until.value ? "&until=" + Math.floor(Date.parse(until.value) / 1000) : "");
+  const data = await api(
+    name + "?page=" + n + before + range + "&q=" + encodeURIComponent(q),
+  );
+  query.value = q;
   if (n === 1) cursors.length = 0;
+  selected.value = [];
   session.value = data;
   tab.value = name;
   page.value = n;
   search.value = q;
 }
 async function refreshAfterWrite() {
-  try { await load(); }
-  catch { ElMessage.warning("操作已提交，但列表刷新失败，请重新登录或刷新查看。"); }
+  try {
+    await load();
+  } catch {
+    ElMessage.warning("操作已提交，但列表刷新失败，请重新登录或刷新查看。");
+  }
 }
 function saveOptions() {
   run(async () => {
@@ -201,40 +488,96 @@ function signIn() {
 }
 function addGroup() {
   run(async () => {
-    const { value } = await ElMessageBox.prompt("请输入完整的负数群 ID", "按 ID 配置群组", {
-      inputPattern: /^-[1-9]\d{0,15}$/, inputErrorMessage: "请输入有效的群 ID",
-    });
+    const { value } = await ElMessageBox.prompt(
+      "请输入完整的负数群 ID",
+      "按 ID 配置群组",
+      {
+        inputPattern: /^-[1-9]\d{0,15}$/,
+        inputErrorMessage: "请输入有效的群 ID",
+      },
+    );
     const chat = Number(value);
     if (!Number.isSafeInteger(chat)) throw Error("群 ID 超出有效范围");
     const info = await api("inspect", { chat });
     edit({ ...info, chat });
   });
 }
-function searchAll(){if(serverSearch.value)run(async()=>{query.value=search.value;await load(tab.value,1)})}
-const access = reactive({chat:"",ids:"",policy:"black",reason:"",days:0});
-function updateList(){run(async()=>{
- const chat=Number(access.chat),ids=[...new Set(access.ids.split(/[，,\s]+/).filter(Boolean).map(Number))];
- if(!access.chat.trim()||!Number.isSafeInteger(chat)||chat>0||!ids.length||ids.length>500||ids.some(id=>!Number.isSafeInteger(id)||id<1))throw Error("请输入有效群 ID 和 1–500 个成员 ID");
- await ElMessageBox.confirm(`确定更新群 ${chat} 的 ${ids.length} 条名单？`,"更新名单");
- await api("list",{chat,ids,policy:access.policy,reason:access.reason,expires:access.days?Math.floor(Date.now()/1000)+86400*access.days:0});
- access.ids="";await load("lists",1)
-})}
-function handleCase(row:Row,policy:string){
- const action=tab.value==='applications'?'decide':'ticket';
- run(async()=>{
- await ElMessageBox.confirm(`确认对群 ${row.chat} 的成员 ${row.uid} 执行「${policy}」？提交后请查看任务结果。`,"确认处理");
- await api(action,{chat:row.chat,uid:row.uid,id:row.id,policy});
- await refreshAfterWrite();
- })
+function searchAll() {
+  if (serverSearch.value)
+    run(async () => {
+      query.value = search.value;
+      await load(tab.value, 1);
+    });
 }
-function scan(chat:number){run(async()=>{await api("scan",{chat});ElMessage.success("已提交核对，按最早核对时间处理最多 100 人")})}
+const access = reactive({
+  chat: "",
+  ids: "",
+  policy: "black",
+  reason: "",
+  days: 0,
+});
+function updateList() {
+  run(async () => {
+    const chat = Number(access.chat),
+      ids = [
+        ...new Set(
+          access.ids
+            .split(/[，,\s]+/)
+            .filter(Boolean)
+            .map(Number),
+        ),
+      ];
+    if (
+      !access.chat.trim() ||
+      !Number.isSafeInteger(chat) ||
+      chat > 0 ||
+      !ids.length ||
+      ids.length > 500 ||
+      ids.some((id) => !Number.isSafeInteger(id) || id < 1)
+    )
+      throw Error("请输入有效群 ID 和 1–500 个成员 ID");
+    await ElMessageBox.confirm(
+      `确定更新群 ${chat} 的 ${ids.length} 条名单？`,
+      "更新名单",
+    );
+    await api("list", {
+      chat,
+      ids,
+      policy: access.policy,
+      reason: access.reason,
+      expires: access.days
+        ? Math.floor(Date.now() / 1000) + 86400 * access.days
+        : 0,
+    });
+    access.ids = "";
+    await load("lists", 1);
+  });
+}
+function handleCase(row: Row, policy: string) {
+  const action = tab.value === "applications" ? "decide" : "ticket";
+  run(async () => {
+    await ElMessageBox.confirm(
+      `确认对群 ${row.chat} 的成员 ${row.uid} 执行「${policy}」？提交后请查看任务结果。`,
+      "确认处理",
+    );
+    await api(action, { chat: row.chat, uid: row.uid, id: row.id, policy });
+    await refreshAfterWrite();
+  });
+}
+function scan(chat: number) {
+  run(async () => {
+    await api("scan", { chat });
+    ElMessage.success("已提交核对，按最早核对时间处理最多 100 人");
+  });
+}
 function edit(row: Row) {
   sample.value = "";
   target.value = row;
   const source = row.rules || session.value.defaults;
   rule.value = {
-    ...source,
- guard:{...source.guard},community:{...source.community},
+    ...JSON.parse(JSON.stringify(source)),
+    guard: { ...source.guard },
+    community: { ...source.community },
     keyword_enabled: !!source.keyword_enabled,
     keywords: (source.keywords || []).map((k: Row) => ({ ...k })),
   };
@@ -242,14 +585,19 @@ function edit(row: Row) {
 }
 const sample = ref("");
 const preview = ref<Row | null>(null);
-const previewKey = computed(() => JSON.stringify([target.value.chat, rule.value.keywords, sample.value]));
-watch(previewKey, () => { preview.value = null; });
+const previewKey = computed(() =>
+  JSON.stringify([target.value.chat, rule.value.keywords, sample.value]),
+);
+watch(previewKey, () => {
+  preview.value = null;
+});
 function testKeywords() {
   run(async () => {
     const key = previewKey.value;
     preview.value = null;
     const result = await api("keyword-test", {
-      sample: sample.value, rules: { keywords: rule.value.keywords },
+      sample: sample.value,
+      rules: { keywords: rule.value.keywords },
     });
     if (key === previewKey.value) preview.value = result;
   });
@@ -262,29 +610,49 @@ function save() {
     if (rule.value.keyword_enabled && !rule.value.keywords.length)
       throw Error("请添加关键词规则，或关闭关键词回复");
     const seen = new Set<string>();
-    const keywords = rule.value.keywords.filter((k: Row) =>
-      rule.value.keyword_enabled || k.word.trim() || k.reply.trim());
+    const keywords = rule.value.keywords.filter(
+      (k: Row) => rule.value.keyword_enabled || k.word.trim() || k.reply.trim(),
+    );
     for (const [index, k] of keywords.entries()) {
       const word = k.word.trim();
       if (!word || word.startsWith("/") || !k.reply.trim())
-        throw Error(`请填写第 ${index + 1} 条关键词和回复，关键词不能以 / 开头`);
-      const key = k.mode + ":" + (k.mode === "regex" ? word : word.toLowerCase());
+        throw Error(
+          `请填写第 ${index + 1} 条关键词和回复，关键词不能以 / 开头`,
+        );
+      const key =
+        k.mode + ":" + (k.mode === "regex" ? word : word.toLowerCase());
       if (seen.has(key)) throw Error(`第 ${index + 1} 条关键词重复`);
       seen.add(key);
     }
-    if (["steps","ban","kick","mute"].includes(rule.value.guard.Action) && JSON.stringify(rule.value.guard)!==JSON.stringify(target.value.rules?.guard))
- await ElMessageBox.confirm("该策略会自动处罚普通成员，请确认已测试匹配条件和处罚顺序。","开启自动处罚");
- if (rule.value.self_unmute && !target.value.rules?.self_unmute)
+    if (
+      [rule.value.guard.Action, rule.value.guard.FloodAction].some((action) =>
+        ["steps", "ban", "kick", "mute"].includes(action),
+      ) &&
+      JSON.stringify(rule.value.guard) !==
+        JSON.stringify(target.value.rules?.guard)
+    )
+      await ElMessageBox.confirm(
+        "该策略会自动处罚普通成员，请确认已测试匹配条件和处罚顺序。",
+        "开启自动处罚",
+      );
+    if (rule.value.self_unmute && !target.value.rules?.self_unmute)
       await ElMessageBox.confirm(
         "开启后，被其他管理员禁言的成员答题通过即可恢复群组默认权限，其他个人限制也会解除。确认开启？",
         "允许成员自助解禁",
       );
-    if (!rule.value.verify && (target.value.rules?.verify || target.value.pending > 0))
+    if (
+      !rule.value.verify &&
+      (target.value.rules?.verify || target.value.pending > 0)
+    )
       await ElMessageBox.confirm(
         `将取消本群 ${target.value.pending} 个待验证会话，在线时会核对后解除验证限制。手动禁言仍然有效。`,
         "关闭验证",
       );
-    const payload = { chat: target.value.chat, rules: { ...rule.value, keywords }, confirmPending: Number(target.value.pending || 0) };
+    const payload = {
+      chat: target.value.chat,
+      rules: { ...rule.value, keywords },
+      confirmPending: Number(target.value.pending || 0),
+    };
     let result = await api("save", payload);
     if (result?.confirmOffline) {
       await ElMessageBox.confirm(
@@ -295,7 +663,9 @@ function save() {
     }
     modal.value = false;
     if (result?.offline) {
-      ElMessage.warning("已离线关闭群规则。未修改 Telegram 权限，请人工核对待复核成员。");
+      ElMessage.warning(
+        "已离线关闭群规则。未修改 Telegram 权限，请人工核对待复核成员。",
+      );
     } else {
       ElMessage.success("群规则已保存");
     }
@@ -336,7 +706,7 @@ function review(row: Row) {
       ElMessage.info(task + " 已提交");
       try {
         for (let i = 0; i < 6; i++) {
-          await new Promise(resolve => setTimeout(resolve, 600));
+          await new Promise((resolve) => setTimeout(resolve, 600));
           const state = await api("review-status?id=" + result.job);
           if (state.status === "done") {
             if (state.note) ElMessage.warning(state.note);
@@ -349,7 +719,9 @@ function review(row: Row) {
           }
           if (i === 5) ElMessage.info(task + " 仍在处理，请在任务队列查看结果");
         }
-      } catch { ElMessage.warning(task + " 已提交，暂时无法获取结果"); }
+      } catch {
+        ElMessage.warning(task + " 已提交，暂时无法获取结果");
+      }
     } else ElMessage.success("已关闭任务记录");
     await refreshAfterWrite();
   });
@@ -358,7 +730,8 @@ onMounted(async () => {
   try {
     await load();
   } catch (e) {
-    if (!(e instanceof ApiError && e.status === 401)) ElMessage.error("管理服务暂不可用，请稍后刷新。");
+    if (!(e instanceof ApiError && e.status === 401))
+      ElMessage.error("管理服务暂不可用，请稍后刷新。");
   }
 });
 </script>
@@ -398,20 +771,26 @@ onMounted(async () => {
     <aside>
       <strong>Telegram Groups</strong>
       <nav>
-        <button
-          v-for="(label, key) in pages"
-          :key="key"
-          :class="{ active: tab === key }"
-          @click="run(() => load(key, 1))"
+        <template v-for="part in sections" :key="part.name">
+          <span class="nav-group">{{ part.name }}</span>
+          <button
+            v-for="key in part.keys"
+            :key="key"
+            :class="{ active: tab === key }"
+            @click="run(() => load(key, 1))"
+          >
+            {{ pages[key] }}
+          </button></template
         >
-          {{ label }}
-        </button>
       </nav>
     </aside>
     <main>
       <header>
         <div>
-          <small>@{{ session.bot }} · {{ session.user }}</small>
+          <small
+            >@{{ session.bot }} · {{ session.user }} ·
+            {{ roleNames[session.role] }}</small
+          >
           <h2>{{ pages[tab] }}</h2>
         </div>
         <div>
@@ -488,24 +867,121 @@ onMounted(async () => {
             ></el-form
           ></el-card
         >
-        <el-card v-if="tab==='lists' && !session.observe">
- <el-form inline><el-input v-model="access.chat" placeholder="群 ID，0 为全局黑名单"/>
- <el-input v-model="access.ids" type="textarea" placeholder="成员 ID，空格、逗号或换行分隔"/>
- <el-input v-model="access.reason" placeholder="原因" maxlength="180"/>
- <el-select v-model="access.policy"><el-option v-for="p in ['black','white','filter','verify','remove']" :key="p" :value="p" :label="labels[p]||'移出名单'"/></el-select>
- 有效天数（0 永久）<el-input-number v-model="access.days" :min="0" :max="3650"/>
- <el-button @click="updateList">更新名单</el-button></el-form></el-card>
- <div class="bar">
-          <el-button v-if="tab === 'groups'" type="primary" :disabled="session.observe" @click="addGroup">按 ID 配置</el-button>
+        <el-card v-if="tab === 'admins' && manage">
+          <h3>管理员授权</h3>
+          <el-select v-model="grant.user" placeholder="选择账号"
+            ><el-option
+              v-for="a in rows"
+              :key="a.username"
+              :label="a.username"
+              :value="a.username"
+              :disabled="a.username === session.user"
+          /></el-select>
+          <el-select v-model="grant.role"
+            ><el-option
+              v-for="(name, key) in roleNames"
+              :key="key"
+              :value="key"
+              :label="name"
+          /></el-select>
+          <el-input
+            v-if="grant.role !== 'owner'"
+            v-model="grant.chats"
+            placeholder="授权群 ID，逗号分隔，留空无权限"
+          />
+          <el-button :disabled="!grant.user || busy" @click="changeRole"
+            >更新授权</el-button
+          ></el-card
+        >
+        <el-card v-if="tab === 'lists' && manage">
+          <el-form inline
+            ><el-input
+              v-model="access.chat"
+              placeholder="群 ID，0 为全局黑名单"
+            />
+            <el-input
+              v-model="access.ids"
+              type="textarea"
+              placeholder="成员 ID，空格、逗号或换行分隔"
+            />
+            <el-input
+              v-model="access.reason"
+              placeholder="原因"
+              maxlength="180"
+            />
+            <el-select v-model="access.policy"
+              ><el-option
+                v-for="p in ['black', 'white', 'filter', 'verify', 'remove']"
+                :key="p"
+                :value="p"
+                :label="labels[p] || '移出名单'"
+            /></el-select>
+            有效天数（0 永久）<el-input-number
+              v-model="access.days"
+              :min="0"
+              :max="3650"
+            />
+            <el-button @click="updateList">更新名单</el-button></el-form
+          ></el-card
+        >
+        <div class="bar">
+          <el-button
+            v-if="tab === 'groups'"
+            type="primary"
+            :disabled="!manage"
+            @click="addGroup"
+            >按 ID 配置</el-button
+          >
           <el-input
             v-model="search"
-            :placeholder="serverSearch?'搜索全部记录，回车查询':'筛选本页 ID、名称或状态'"
- @keyup.enter="searchAll" @clear="searchAll"
+            :placeholder="
+              serverSearch
+                ? '搜索全部记录，回车查询'
+                : '筛选本页 ID、名称或状态'
+            "
+            @keyup.enter="searchAll"
+            @clear="searchAll"
             clearable
             style="max-width: 280px"
           /><small>第 {{ page }} 页</small>
         </div>
-        <el-table :data="shown" empty-text="暂无记录" stripe>
+        <div v-if="rangePages.includes(tab)" class="range">
+          <input aria-label="起始时间" type="datetime-local" v-model="since" />
+          至
+          <input aria-label="截止时间" type="datetime-local" v-model="until" />
+          <el-button size="small" @click="applyRange">筛选时间</el-button>
+        </div>
+        <div class="commands">
+          <el-button v-if="tab !== 'admins'" size="small" @click="exportRows"
+            >导出选中或本页</el-button
+          >
+          <template v-if="tab === 'members' && manage">
+            <el-button
+              v-for="(label, key) in {
+                scan: '批量核对',
+                mute: '批量禁言',
+                unmute: '解除本机禁言',
+                remind: '提醒补验',
+              }"
+              size="small"
+              :key="key"
+              :disabled="!selected.length || busy"
+              @click="batch(key)"
+              >{{ label }}</el-button
+            >
+          </template>
+        </div>
+        <el-table
+          :data="shown"
+          empty-text="暂无记录"
+          stripe
+          @selection-change="selected = $event"
+        >
+          <el-table-column
+            v-if="tab === 'members'"
+            type="selection"
+            width="44"
+          />
           <el-table-column
             v-for="field in fields"
             :key="field"
@@ -550,25 +1026,85 @@ onMounted(async () => {
             }}</template></el-table-column
           >
           <el-table-column
-            v-if="['groups', 'members', 'jobs','applications','tickets'].includes(tab)"
+            v-if="
+              [
+                'groups',
+                'members',
+                'jobs',
+                'applications',
+                'tickets',
+                'history',
+              ].includes(tab)
+            "
             label="操作"
             fixed="right"
             min-width="146"
           >
             <template #default="{ row }"
-              ><template v-if="tab==='applications' && ['open','manual'].includes(row.status)">
- <el-button v-for="(label,key) in {approve:'批准',decline:'拒绝'}" :key="key" link type="primary" :disabled="busy||session.observe" @click="handleCase(row,key)">{{label}}</el-button>
- </template><template v-else-if="tab==='tickets' && row.status==='open'">
- <el-button v-for="(label,key) in (row.kind==='report'?{delete:'删帖',warn:'警告',mute:'禁言',ban:'封禁',ignore:'忽略'}:{close:'结案'})" :key="key" link type="primary" :disabled="busy||session.observe" @click="handleCase(row,String(key))">{{label}}</el-button>
- </template><template v-else-if="tab === 'groups'"
+              ><el-button
+                v-if="tab === 'history'"
+                link
+                :disabled="!manage"
+                @click="useRules(row)"
+                >载入旧版</el-button
+              ><template
+                v-else-if="
+                  tab === 'applications' &&
+                  ['open', 'manual'].includes(row.status)
+                "
+              >
+                <el-button
+                  v-for="(label, key) in { approve: '批准', decline: '拒绝' }"
+                  :key="key"
+                  link
+                  type="primary"
+                  :disabled="busy || !reviewable"
+                  @click="handleCase(row, key)"
+                  >{{ label }}</el-button
+                > </template
+              ><template v-else-if="tab === 'tickets' && row.status === 'open'">
+                <el-button
+                  v-for="(label, key) in row.kind === 'report'
+                    ? {
+                        delete: '删帖',
+                        warn: '警告',
+                        mute: '禁言',
+                        ban: '封禁',
+                        ignore: '忽略',
+                      }
+                    : { close: '结案' }"
+                  :key="key"
+                  link
+                  type="primary"
+                  :disabled="busy || !reviewable"
+                  @click="handleCase(row, String(key))"
+                  >{{ label }}</el-button
+                > </template
+              ><template v-else-if="tab === 'groups'"
                 ><el-button link type="primary" @click="inspect(row)"
-                  >权限检查</el-button><el-button v-if="row.rules" link :disabled="session.observe" @click="scan(row.chat)">批量核对</el-button
+                  >权限检查</el-button
+                ><el-button
+                  v-if="row.rules"
+                  link
+                  :disabled="!reviewable"
+                  @click="scan(row.chat)"
+                  >批量核对</el-button
                 ><el-button
                   link
                   type="primary"
-                  :disabled="session.observe"
+                  :disabled="!manage"
                   @click="edit(row)"
                   >配置</el-button
+                ><el-button
+                  v-if="row.rules && manage"
+                  link
+                  @click="useRules(row, true)"
+                  >复制</el-button
+                ><el-button
+                  v-if="row.rules && manage"
+                  link
+                  @click="distribute(row)"
+                  >批量复制</el-button
                 ></template
               >
               <el-button
@@ -578,9 +1114,11 @@ onMounted(async () => {
                 "
                 type="primary"
                 link
-                :disabled="session.observe || busy"
+                :disabled="!reviewable || busy"
                 @click="review(row)"
-                >{{ tab === "members" ? "重新核对" : "仅关闭任务记录" }}</el-button
+                >{{
+                  tab === "members" ? "重新核对" : "仅关闭任务记录"
+                }}</el-button
               ></template
             >
           </el-table-column></el-table
@@ -605,75 +1143,332 @@ onMounted(async () => {
     >
       <el-form label-width="150px" label-position="left">
         <details v-if="rule.community" class="policy">
- <summary>入群申请、举报与公告</summary>
- <el-form-item label="入群申请"><el-select v-model="rule.community.Admission" placeholder="关闭">
- <el-option label="关闭" value=""/><el-option label="人工审批" value="manual"/><el-option label="答题通过自动批准" value="quiz"/></el-select></el-form-item>
- <el-checkbox v-model="rule.community.Reports">启用 /report 和私聊 /appeal</el-checkbox>
- <el-form-item label="通知群 ID"><el-input-number v-model="rule.community.LogChat" :max="0" :controls="false"/></el-form-item>
- <el-input type="textarea" v-model="rule.community.Welcome" maxlength="900" placeholder="自定义欢迎消息"/>
- <small>支持 {name} {username} {id} {mention} {group} {count} {time} {rules}</small>
- <el-input v-model="rule.community.Photo" placeholder="欢迎图片 HTTPS 地址"/>
- <el-input v-model="rule.community.Button" placeholder="按钮文字"/>
- <el-input v-model="rule.community.Link" placeholder="按钮 HTTPS 链接"/>
- <el-form-item label="欢迎保留秒数"><el-input-number v-model="rule.community.WelcomeTTL" :min="-1" :max="86400"/></el-form-item>
- <small>0 默认 300 秒，-1 永久保留。</small>
- <el-input v-model="rule.community.Farewell" placeholder="离群通知，可用 {name} 和 {id}"/>
- <el-input type="textarea" v-model="rule.community.Announcement" maxlength="3000" placeholder="定时公告，留空关闭"/>
- <template v-if="rule.community.Announcement">
- <el-input v-model="rule.community.Clock" placeholder="北京时间 HH:mm"/>
- <el-form-item label="每周几，0 每天"><el-input-number v-model="rule.community.Weekday" :min="0" :max="7"/></el-form-item>
- <el-input v-model="rule.community.Once" placeholder="可选单次日期 YYYY-MM-DD，优先于周期"/>
- </template></details>
- <details v-if="rule.guard" class="policy">
- <summary>安全防护和自动核对</summary>
- <el-checkbox v-model="rule.guard.Tools">管理员扩展命令</el-checkbox>
- <el-checkbox v-model="rule.guard.GlobalBan">启用全局黑名单</el-checkbox>
- <el-checkbox v-model="rule.guard.Emergency">紧急入群防护</el-checkbox>
- <el-input type="textarea" v-model="rule.guard.RulesText" placeholder="群规 /rules"/>
- <el-input v-model="rule.guard.Steps" placeholder="处罚顺序 warn,10m,1h,1d,kick"/>
- <el-form-item v-for="(label,key) in {WarnDays:'警告天数（默认30）',AlertAt:'每分钟警戒人数',RaidAt:'每分钟紧急人数',RaidMinutes:'防护分钟'}" :key="key" :label="label">
- <el-input-number :min="0" :max="key==='WarnDays'?365:1440" v-model="rule.guard[key]"/></el-form-item>
- <small>入群阈值 0 关闭。紧急模式下暂停欢迎和群内提示，未启用验证时临时禁言新成员。自动禁言需开启手动禁言。</small>
- <el-checkbox v-model="rule.guard.AutoCheck">每小时核对待复核成员</el-checkbox>
- <el-form-item label="关键词冷却（秒）"><el-input-number v-model="rule.guard.Cooldown" :min="0" :max="86400"/></el-form-item>
- <el-form-item label="消息审核"><el-select v-model="rule.guard.Action" placeholder="关闭">
- <el-option v-for="(name,k) in { '':'关闭',log:'仅记录',review:'人工审核',delete:'删除',warn:'警告',steps:'阶梯处罚',mute:'定时禁言',kick:'移出',ban:'永久封禁'}" :key="k" :value="k" :label="name"/></el-select></el-form-item>
- <template v-if="rule.guard.Action">
- <el-checkbox v-for="(name,k) in {Links:'网址',Telegram:'TG 链接',Forward:'转发',Mentions:'提及成员',Emoji:'自定义表情',ByTopic:'话题独立计数'}" :key="k" v-model="rule.guard[k]">{{ name }}</el-checkbox>
- <el-input type="textarea" v-model="rule.guard.Words" placeholder="敏感词，每行一个"/>
- <el-input v-model="rule.guard.Pattern" placeholder="审核正则（可选）"/>
- <small>以下为允许的最大条数或人数，0 表示关闭。</small>
- <el-form-item v-for="(name,k) in {Flood:'10 秒发言',Repeat:'30 秒重复',Cross:'30 秒同文人数',Media:'10 秒媒体',Stickers:'10 秒贴纸',LinkLimit:'60 秒链接',Tags:'单条提及人数'}" :key="k" :label="name"><el-input-number v-model="rule.guard[k]" :min="0" :max="500"/></el-form-item>
- </template></details>
- <el-form-item label="关键词回复">
-          <el-switch v-model="rule.keyword_enabled" aria-label="关键词回复"
-            @change="rule.keyword_enabled && !rule.keywords.length && addKeyword()" />
-          <small v-if="!rule.keyword_enabled && rule.keywords?.length">已暂停，保留 {{ rule.keywords.length }} 条规则</small>
+          <summary>入群申请、举报与公告</summary>
+          <el-input
+            type="textarea"
+            v-model="rule.community.Commands"
+            placeholder="自定义命令，每行 /price=请查看置顶消息"
+          />
+          <el-form-item label="入群申请"
+            ><el-select v-model="rule.community.Admission" placeholder="关闭">
+              <el-option label="关闭" value="" /><el-option
+                label="人工审批"
+                value="manual" /><el-option
+                label="答题通过自动批准"
+                value="quiz" /></el-select
+          ></el-form-item>
+          <el-checkbox v-model="rule.community.Reports"
+            >启用 /report 和私聊 /appeal</el-checkbox
+          >
+          <el-form-item label="通知群 ID"
+            ><el-input-number
+              v-model="rule.community.LogChat"
+              :max="0"
+              :controls="false"
+          /></el-form-item>
+          <el-input
+            type="textarea"
+            v-model="rule.community.Welcome"
+            maxlength="900"
+            placeholder="自定义欢迎消息"
+          />
+          <small
+            >支持 {name} {username} {id} {mention} {group} {count} {time}
+            {rules}</small
+          >
+          <el-input
+            v-model="rule.community.Photo"
+            placeholder="欢迎图片 HTTPS 地址"
+          />
+          <el-input v-model="rule.community.Button" placeholder="按钮文字" />
+          <el-input
+            v-model="rule.community.Link"
+            placeholder="按钮 HTTPS 链接"
+          />
+          <el-form-item label="欢迎保留秒数"
+            ><el-input-number
+              v-model="rule.community.WelcomeTTL"
+              :min="-1"
+              :max="86400"
+          /></el-form-item>
+          <small>0 默认 300 秒，-1 永久保留。</small>
+          <el-input
+            v-model="rule.community.Farewell"
+            placeholder="离群通知，可用 {name} 和 {id}"
+          />
+          <el-input
+            type="textarea"
+            v-model="rule.community.Announcement"
+            maxlength="3000"
+            placeholder="定时公告，留空关闭"
+          />
+          <template v-if="rule.community.Announcement">
+            <el-input
+              v-model="rule.community.Clock"
+              placeholder="北京时间 HH:mm"
+            />
+            <el-form-item label="每周几，0 每天"
+              ><el-input-number
+                v-model="rule.community.Weekday"
+                :min="0"
+                :max="7"
+            /></el-form-item>
+            <el-input
+              v-model="rule.community.Once"
+              placeholder="可选单次日期 YYYY-MM-DD，优先于周期"
+            />
+          </template>
+        </details>
+        <details v-if="rule.guard" class="policy">
+          <summary>安全防护和自动核对</summary>
+          <el-checkbox v-model="rule.guard.CleanService"
+            >清理进退群和置顶通知</el-checkbox
+          >
+          <el-checkbox v-model="rule.guard.StrictLift"
+            >自助解禁遇到混合权限时交管理员处理</el-checkbox
+          >
+          <el-checkbox v-model="rule.guard.Stats"
+            >统计活跃、增长与邀请来源</el-checkbox
+          >
+          <el-checkbox v-model="rule.guard.Tools">管理员扩展命令</el-checkbox>
+          <el-checkbox v-model="rule.guard.GlobalBan"
+            >启用全局黑名单</el-checkbox
+          >
+          <el-checkbox v-model="rule.guard.Emergency">紧急入群防护</el-checkbox>
+          <el-input
+            type="textarea"
+            v-model="rule.guard.RulesText"
+            placeholder="群规 /rules"
+          />
+          <el-input
+            v-model="rule.guard.Steps"
+            placeholder="处罚顺序 warn,10m,1h,1d,kick"
+          />
+          <el-form-item
+            v-for="(label, key) in {
+              WarnDays: '警告天数（默认30）',
+              AlertAt: '每分钟警戒人数',
+              RaidAt: '每分钟紧急人数',
+              RaidMinutes: '防护分钟',
+            }"
+            :key="key"
+            :label="label"
+          >
+            <el-input-number
+              :min="0"
+              :max="key === 'WarnDays' ? 365 : 1440"
+              v-model="rule.guard[key]"
+          /></el-form-item>
+          <small
+            >入群阈值 0
+            关闭。紧急模式下暂停欢迎和群内提示，未启用验证时临时禁言新成员。自动禁言需开启手动禁言。</small
+          >
+          <el-checkbox v-model="rule.guard.AutoCheck"
+            >每小时核对待复核成员</el-checkbox
+          >
+          <el-form-item label="关键词冷却（秒）"
+            ><el-input-number
+              v-model="rule.guard.Cooldown"
+              :min="0"
+              :max="86400"
+          /></el-form-item>
+          <el-form-item label="消息审核"
+            ><el-select v-model="rule.guard.Action" placeholder="关闭">
+              <el-option
+                v-for="(name, k) in {
+                  '': '关闭',
+                  log: '仅记录',
+                  review: '人工审核',
+                  delete: '删除',
+                  warn: '警告',
+                  steps: '阶梯处罚',
+                  mute: '定时禁言',
+                  kick: '移出',
+                  ban: '永久封禁',
+                }"
+                :key="k"
+                :value="k"
+                :label="name" /></el-select
+          ></el-form-item>
+          <template v-if="rule.guard.Action">
+            <el-form-item label="刷屏独立策略"
+              ><el-select
+                v-model="rule.guard.FloodAction"
+                placeholder="沿用审核策略"
+                ><el-option
+                  v-for="(label, key) in {
+                    '': '沿用审核策略',
+                    log: '仅记录',
+                    review: '复核',
+                    warn: '警告',
+                    delete: '删除',
+                    steps: '阶梯处罚',
+                    mute: '禁言',
+                    kick: '移出',
+                    ban: '封禁',
+                  }"
+                  :key="key"
+                  :value="key"
+                  :label="label" /></el-select
+            ></el-form-item>
+            <el-checkbox v-model="rule.guard.AI"
+              >本机 AI 辅助复核（发送正文至本机分类服务）</el-checkbox
+            >
+            <el-form-item label="新人保护小时"
+              ><el-input-number
+                v-model="rule.guard.NewHours"
+                :min="0"
+                :max="168"
+            /></el-form-item>
+            <small
+              >保护期内禁止链接和媒体。夜间时段使用北京时间，起止相同表示关闭。命中后执行上方审核策略。</small
+            >
+            <el-form-item
+              v-for="(label, key) in {
+                NightStart: '夜间开始时',
+                NightEnd: '夜间结束时',
+              }"
+              :key="key"
+              :label="label"
+              ><el-input-number v-model="rule.guard[key]" :min="0" :max="23"
+            /></el-form-item>
+            <el-select
+              multiple
+              placeholder="限制媒体类型"
+              :model-value="
+                (rule.guard.BlockMedia || '').split(',').filter(Boolean)
+              "
+              @update:model-value="
+                (values: string[]) => (rule.guard.BlockMedia = values.join(','))
+              "
+              ><el-option
+                v-for="(label, key) in {
+                  photo: '图片',
+                  video: '视频',
+                  animation: '动图',
+                  document: '文件',
+                  audio: '语音和音频',
+                  sticker: '贴纸',
+                }"
+                :key="key"
+                :label="label"
+                :value="key"
+            /></el-select>
+            <el-checkbox
+              v-for="(name, k) in {
+                Links: '网址',
+                Telegram: 'TG 链接',
+                Forward: '转发',
+                Mentions: '提及成员',
+                Emoji: '自定义表情',
+                ByTopic: '话题独立计数',
+              }"
+              :key="k"
+              v-model="rule.guard[k]"
+              >{{ name }}</el-checkbox
+            >
+            <el-input
+              type="textarea"
+              v-model="rule.guard.Words"
+              placeholder="敏感词，每行一个"
+            />
+            <el-input
+              v-model="rule.guard.Pattern"
+              placeholder="审核正则（可选）"
+            />
+            <small>以下为允许的最大条数或人数，0 表示关闭。</small>
+            <el-form-item
+              v-for="(name, k) in {
+                Flood: '10 秒发言',
+                Repeat: '30 秒重复',
+                Cross: '30 秒同文人数',
+                Media: '10 秒媒体',
+                Stickers: '10 秒贴纸',
+                LinkLimit: '60 秒链接',
+                Tags: '单条提及人数',
+              }"
+              :key="k"
+              :label="name"
+              ><el-input-number v-model="rule.guard[k]" :min="0" :max="500"
+            /></el-form-item>
+          </template>
+        </details>
+        <el-form-item label="关键词回复">
+          <el-switch
+            v-model="rule.keyword_enabled"
+            aria-label="关键词回复"
+            @change="
+              rule.keyword_enabled && !rule.keywords.length && addKeyword()
+            "
+          />
+          <small v-if="!rule.keyword_enabled && rule.keywords?.length"
+            >已暂停，保留 {{ rule.keywords.length }} 条规则</small
+          >
         </el-form-item>
-        <div v-if="rule.keyword_enabled || rule.keywords?.length" class="keywords">
-          <small>精确匹配优先，其余按列表顺序取第一条。忽略首尾空格，只有正则默认区分大小写。</small>
+        <div
+          v-if="rule.keyword_enabled || rule.keywords?.length"
+          class="keywords"
+        >
+          <small
+            >精确匹配优先，其余按列表顺序取第一条。忽略首尾空格，只有正则默认区分大小写。</small
+          >
           <div v-for="(item, i) in rule.keywords" :key="i" class="keyword-row">
             <el-select v-model="item.mode" aria-label="匹配方式">
               <el-option label="精确匹配" value="exact" />
               <el-option label="包含匹配" value="contains" />
               <el-option label="正则匹配" value="regex" />
             </el-select>
-            <el-input v-model="item.word" :placeholder="item.mode === 'regex' ? '如 ^查询(.+)$' : '关键词，如 群规'"
-              :maxlength="item.mode === 'regex' ? 256 : 64" />
-            <el-button link type="danger" @click="rule.keywords.splice(i, 1)">删除</el-button>
-            <el-input v-model="item.reply" type="textarea" placeholder="回复内容（纯文本）"
-              :autosize="{ minRows: 2, maxRows: 5 }" maxlength="500" show-word-limit />
-            <small v-if="item.mode === 'regex'">Go RE2 语法，最多 256 字。用 (?i) 忽略大小写。回复中 $0 表示命中内容，$1、$2 表示捕获组，$$ 表示美元符号。展开后最多 500 字。</small>
+            <el-input
+              v-model="item.word"
+              :placeholder="
+                item.mode === 'regex' ? '如 ^查询(.+)$' : '关键词，如 群规'
+              "
+              :maxlength="item.mode === 'regex' ? 256 : 64"
+            />
+            <el-button link type="danger" @click="rule.keywords.splice(i, 1)"
+              >删除</el-button
+            >
+            <el-input
+              v-model="item.reply"
+              type="textarea"
+              placeholder="回复内容（纯文本）"
+              :autosize="{ minRows: 2, maxRows: 5 }"
+              maxlength="500"
+              show-word-limit
+            />
+            <small v-if="item.mode === 'regex'"
+              >Go RE2 语法，最多 256 字。用 (?i) 忽略大小写。回复中 $0
+              表示命中内容，$1、$2 表示捕获组，$$ 表示美元符号。展开后最多 500
+              字。</small
+            >
           </div>
-          <el-button link type="primary" :disabled="rule.keywords.length >= 10" @click="addKeyword">
+          <el-button
+            link
+            type="primary"
+            :disabled="rule.keywords.length >= 10"
+            @click="addKeyword"
+          >
             ＋ 添加规则（{{ rule.keywords.length }}/10）
           </el-button>
           <div v-if="rule.keywords.length" class="keyword-test">
-            <el-input v-model="sample" type="textarea" maxlength="4096" placeholder="输入测试消息，不会发送到群里" />
-            <el-button :disabled="busy || !sample.trim()" @click="testKeywords">测试匹配</el-button>
+            <el-input
+              v-model="sample"
+              type="textarea"
+              maxlength="4096"
+              placeholder="输入测试消息，不会发送到群里"
+            />
+            <el-button :disabled="busy || !sample.trim()" @click="testKeywords"
+              >测试匹配</el-button
+            >
             <div v-if="preview" role="status">
-              {{ preview.matched ? `命中第 ${preview.number} 条规则` : "未匹配到规则" }}
-              <div v-if="preview.matched" class="keyword-preview">{{ preview.reply }}</div>
+              {{
+                preview.matched
+                  ? `命中第 ${preview.number} 条规则`
+                  : "未匹配到规则"
+              }}
+              <div v-if="preview.matched" class="keyword-preview">
+                {{ preview.reply }}
+              </div>
             </div>
           </div>
         </div>
@@ -681,11 +1476,16 @@ onMounted(async () => {
           ><el-switch v-model="rule.delete"
         /></el-form-item>
         <el-form-item label="手动禁言"
-          ><el-switch v-model="rule.mute" @change="!rule.mute && (rule.self_unmute = false)"
+          ><el-switch
+            v-model="rule.mute"
+            @change="!rule.mute && (rule.self_unmute = false)"
         /></el-form-item>
         <el-form-item label="允许自助解禁">
           <el-switch v-model="rule.self_unmute" :disabled="!rule.mute" />
-          <small>被其他管理员禁言的成员可私聊 /unmute 答题解禁。通过后恢复群组默认权限，答错不会移出群组。</small>
+          <small
+            >被其他管理员禁言的成员可私聊 /unmute
+            答题解禁。通过后恢复群组默认权限，答错不会移出群组。</small
+          >
         </el-form-item>
         <el-form-item label="默认禁言（分钟）"
           ><el-input-number
@@ -729,7 +1529,20 @@ onMounted(async () => {
   </div>
 </template>
 <style>
-.policy{padding:12px;background:#f3f6fa;margin:10px 0 18px;border-radius:8px}.policy summary{cursor:pointer;color:#176b91;font-weight:600}.policy>*{margin-bottom:10px}
+.policy {
+  padding: 12px;
+  background: #f3f6fa;
+  margin: 10px 0 18px;
+  border-radius: 8px;
+}
+.policy summary {
+  cursor: pointer;
+  color: #176b91;
+  font-weight: 600;
+}
+.policy > * {
+  margin-bottom: 10px;
+}
 .keywords {
   margin: -8px 0 20px;
   color: #52667a;
@@ -740,7 +1553,8 @@ onMounted(async () => {
   gap: 8px;
   margin: 12px 0;
 }
-.keyword-row .el-textarea, .keyword-row small {
+.keyword-row .el-textarea,
+.keyword-row small {
   grid-column: 1 / -1;
 }
 .keyword-test {
@@ -789,6 +1603,43 @@ onMounted(async () => {
   font-size: 24px;
   margin: 8px 0 28px;
 }
+.nav-group {
+  padding: 12px 16px 3px;
+  color: #89b7c2;
+  font-size: 12px;
+  letter-spacing: 2px;
+}
+.range {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+.range input {
+  border: 1px solid #ccd9e2;
+  border-radius: 5px;
+  padding: 5px;
+  color: #29485c;
+}
+.commands {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.commands button {
+  margin: 0 !important;
+}
+@media (min-width: 801px) {
+  aside {
+    height: 100vh;
+    position: sticky;
+    top: 0;
+    overflow: auto;
+    box-sizing: border-box;
+  }
+}
 .layout {
   grid-template-columns: 216px minmax(0, 1fr);
 }
@@ -811,7 +1662,7 @@ nav button {
   background: none;
   text-align: left;
   cursor: pointer;
-  padding: 13px 16px;
+  padding: 8px 16px;
   border-radius: 8px;
   color: #bed4df;
   font-size: 15px;
@@ -876,6 +1727,9 @@ footer {
   nav {
     display: flex;
     overflow: auto;
+  }
+  .nav-group {
+    display: none;
   }
   nav button {
     flex: none;

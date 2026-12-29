@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -67,6 +68,9 @@ func testCommunity(t *testing.T, s *Service, db *sql.DB, ingest func(...Update),
 	if transact(ctx, db, func(tx *sql.Tx) error { return decide(tx, chat.ID, 705, 99241, "approve") }) == nil {
 		t.Fatal("ambiguous approval replayed")
 	}
+	cfg.Community.LogChat = -99239
+	exec("INSERT INTO managed_groups(chat,rules) VALUES(-99239,?)", encode(defaults()))
+	exec("UPDATE managed_groups SET rules=? WHERE chat=?", encode(cfg), chat.ID)
 	report := Message{Chat: chat, ID: 20, From: User{ID: 704}, Text: "/report", Date: now(), Reply: &Message{ID: 18, From: User{ID: 33}}}
 	ingest(Update{ID: 99236, Message: &report}, Update{ID: 99237, Message: &report})
 	if n("SELECT COUNT(*) FROM tickets WHERE kind='report'") != 1 {
@@ -77,7 +81,23 @@ func testCommunity(t *testing.T, s *Service, db *sql.DB, ingest func(...Update),
 	if err == nil {
 		t.Error("cross-group ticket")
 	}
-	must(t, transact(ctx, db, func(tx *sql.Tx) error { return ticketAction(tx, chat.ID, int64(id), "ignore") }))
+	notice := n("SELECT notice FROM tickets WHERE kind='report'")
+	if notice <= 0 {
+		t.Fatal("no moderation buttons")
+	}
+	cb := Callback{ID: "cb", Data: fmt.Sprintf("ticket:%d:%d:ignore", chat.ID, id), From: User{ID: 704}, Message: &Message{Chat: Chat{ID: cfg.Community.LogChat}, ID: int64(notice)}}
+	ingest(Update{ID: 99851, Callback: &cb})
+	cb.From.ID = 11
+	cb.Message.ID++
+	ingest(Update{ID: 99852, Callback: &cb})
+	if n("SELECT COUNT(*) FROM tickets WHERE status='open'") != 1 {
+		t.Fatal("unauthorized or unrelated callback")
+	}
+	cb.Message.ID--
+	ingest(Update{ID: 99853, Callback: &cb}, Update{ID: 99854, Callback: &cb})
+	if n("SELECT COUNT(*) FROM tickets WHERE status='ignore'") != 1 || n("SELECT COUNT(*) FROM audit_logs WHERE username='tg:11' AND action='ticket ignore'") != 1 {
+		t.Fatal("callback not single use")
+	}
 	exec("INSERT INTO members(chat,uid,phase) VALUES(?,33,'passed')", chat.ID)
 	reply.Text = "/appeal -99231 test"
 	reply.Reply = nil

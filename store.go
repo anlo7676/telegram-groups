@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"os"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"telegram-groups/internal/repository"
@@ -17,6 +19,8 @@ import (
 const metricSQL = "INSERT INTO daily_metrics VALUES(FLOOR((UNIX_TIMESTAMP()+28800)/86400),?,1) ON DUPLICATE KEY UPDATE amount=amount+1"
 
 type Service struct {
+	filters        sync.Map
+	limits         limiter
 	keywordReplies sync.Map
 	db             *sql.DB
 	api            Client
@@ -83,13 +87,8 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 					if err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err
 					}
-					var r Rules
-					if err == nil && json.Unmarshal(raw, &r) == nil {
-						m.guard = r.Guard
-						m.keywordMatcher, err = r.compileKeywords()
-						if err != nil {
-							slog.Warn("invalid keyword rules", "chat", chat.ID)
-						}
+					if err == nil {
+						m = s.filterFor(chat.ID, raw, m.after)
 					}
 					keywords[chat.ID] = m
 				}
@@ -105,7 +104,23 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 						guardEvent = Event{Kind: "guard", Chat: chat.ID, Msg: msg.ID, UID: msg.From.ID, Date: e.Date, Seq: u.ID, Topic: msg.Topic, Arg: reason, Phase: digest(encode(g))}
 					}
 				}
-				if guardEvent.Kind != "" && e.Kind == "" {
+				if g.CleanService && (len(msg.NewMembers) > 0 || msg.Gone != nil || msg.Pinned != nil) && e.Kind == "" {
+					e.Kind = "clean_event"
+					e.Msg = msg.ID
+				}
+				if g.AI && g.enabled() && guardEvent.Kind == "" && e.Kind == "" && os.Getenv("LOCAL_CLASSIFIER_PORT") != "" && strings.TrimSpace(msg.Text+msg.Caption) != "" {
+					guardEvent = Event{Kind: "guard", Op: "ai", Chat: chat.ID, Msg: msg.ID, UID: msg.From.ID, Date: e.Date, Seq: u.ID, Phase: digest(encode(g)), ReplyKey: s.cacheReply(msg.Text + " " + msg.Caption)}
+				}
+				if e.Kind == "" && u.Edited == nil && len(m.commands) > 0 {
+					cmd, to, tag := strings.Cut(strings.TrimSpace(msg.Text), "@")
+					if value := m.commands[cmd]; value != "" && (!tag || strings.EqualFold(to, s.bot.Username)) {
+						e.Kind = "custom"
+						e.Arg = cmd
+						e.Phase = digest(value)
+						e.Msg = msg.ID
+					}
+				}
+				if guardEvent.Kind != "" && e.Kind == "" && guardEvent.Op != "ai" {
 					e = guardEvent
 					guardEvent = Event{}
 				}
@@ -119,7 +134,8 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			}
 			// Only actions and bot membership changes require a replay guard.
 			// Other messages can still discover a group and advance the cursor.
-			if e.Kind != "" || u.Me != nil {
+			countMessage := g.Stats && u.Message != nil && groupMessage(msg) && u.Edited == nil
+			if e.Kind != "" || guardEvent.Kind != "" || u.Me != nil || countMessage {
 				res, err := t.Exec("INSERT IGNORE INTO telegram_updates VALUES(?,?,?)", s.bot.ID, u.ID, now())
 				if err != nil {
 					return err
@@ -149,13 +165,23 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 				}
 				continue
 			}
-			if e.Kind == "" {
-				continue
+			if countMessage {
+				if _, err := t.Exec("INSERT INTO activity(chat,day_id,uid,messages) VALUES(?,?,?,1) ON DUPLICATE KEY UPDATE messages=messages+1", chat.ID, dayID(msg.Date), msg.From.ID); err != nil {
+					return err
+				}
+			}
+			if u.Me != nil && chat.ID < 0 && (state == "kicked" || state == "left" || u.Me.Old.admin() && (!u.Me.New.admin() || u.Me.Old.Restrict && !u.Me.New.Restrict || u.Me.Old.Delete && !u.Me.New.Delete || u.Me.Old.Invite && !u.Me.New.Invite)) {
+				if err := alert(t, chat.ID, "机器人离群或管理权限减少"); err != nil {
+					return err
+				}
 			}
 			if guardEvent.Kind != "" {
 				if err := queue(t, guardEvent, now()); err != nil {
 					return err
 				}
+			}
+			if e.Kind == "" {
+				continue
 			}
 			if e.Kind == "keyword" && g.Cooldown > 0 {
 				ok, err := allowReply(t, e, g.Cooldown)
@@ -212,7 +238,7 @@ func (s *Service) poll(ctx context.Context) {
 		cursor, err := repository.New(s.db).GetCursor(ctx, s.bot.ID)
 		var list []Update
 		if err == nil {
-			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "edited_message", "chat_join_request", "chat_member", "my_chat_member"}}, &list)
+			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "edited_message", "chat_join_request", "callback_query", "chat_member", "my_chat_member"}}, &list)
 		}
 		if err == nil {
 			err = s.ingest(ctx, list)
@@ -350,7 +376,7 @@ func (s *Service) flagReview(ctx context.Context, j Job) error {
 	return transact(ctx, s.db, func(t *sql.Tx) error { return flagReviewTx(ctx, t, j) })
 }
 
-const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty')"
+const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty','batch')"
 
 func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	var status string
@@ -363,6 +389,9 @@ func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	}
 	if _, err := t.Exec("UPDATE scheduled_jobs SET payload=JSON_SET(payload,'$.Reconciled',1) WHERE id=?", j.ID); err != nil {
 		return err
+	}
+	if j.Kind == "batch" && (j.Op == "mute" || j.Op == "unmute") {
+		j.Kind = j.Op
 	}
 	if (j.Kind == "penalty" || j.Kind == "mod") && (j.Op == "mute" || j.Op == "raid") {
 		j.Kind = "mute"
@@ -474,7 +503,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"tickets WHERE created", o.LogDays}, {"applications WHERE deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 1}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"alerts WHERE created", o.LogDays}, {"rule_history WHERE created", o.AuditDays}, {"tickets WHERE created", o.LogDays}, {"applications WHERE deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 8}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {

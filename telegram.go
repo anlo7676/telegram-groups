@@ -89,6 +89,9 @@ type Chat struct {
 }
 type Entity struct{ Type, URL string }
 type Message struct {
+	NewMembers                                               []User   `json:"new_chat_members"`
+	Gone                                                     *User    `json:"left_chat_member"`
+	Pinned                                                   *Message `json:"pinned_message"`
 	Caption                                                  string
 	Entities                                                 []Entity
 	CaptionEntities                                          []Entity        `json:"caption_entities"`
@@ -148,6 +151,10 @@ func (c Client) member(ctx context.Context, chat, uid int64) (Member, error) {
 }
 
 type Change struct {
+	Invite *struct {
+		Name string
+		Link string `json:"invite_link"`
+	} `json:"invite_link"`
 	Chat Chat
 	From User
 	Date int64
@@ -160,17 +167,25 @@ type JoinRequest struct {
 	Contact int64 `json:"user_chat_id"`
 	Date    int64
 }
+type Callback struct {
+	ID, Data string
+	From     User
+	Message  *Message
+}
 type Update struct {
-	Request *JoinRequest `json:"chat_join_request"`
-	Edited  *Message     `json:"edited_message"`
-	ID      int64        `json:"update_id"`
-	Message *Message
-	Me      *Change `json:"my_chat_member"`
-	Change  *Change `json:"chat_member"`
+	Callback *Callback    `json:"callback_query"`
+	Request  *JoinRequest `json:"chat_join_request"`
+	Edited   *Message     `json:"edited_message"`
+	ID       int64        `json:"update_id"`
+	Message  *Message
+	Me       *Change `json:"my_chat_member"`
+	Change   *Change `json:"chat_member"`
 }
 
 // Event deliberately omits ordinary chat text and reply bodies.
 type Event struct {
+	Handle                                         string `json:",omitempty"`
+	Source                                         string `json:",omitempty"`
 	Op                                             string `json:",omitempty"`
 	ReplyKey                                       string `json:",omitempty"`
 	Chat, UID, Actor, Seq, Date, Msg, Topic, Other int64
@@ -182,6 +197,9 @@ type Event struct {
 
 func normalize(u Update, bot User) (Chat, string, Event) {
 	e := Event{Seq: u.ID}
+	if b := u.Callback; b != nil {
+		return Chat{}, "", callbackEvent(b, u.ID)
+	}
 	if a := u.Request; a != nil {
 		if a.Chat.ID < 0 && a.From.ID > 0 && !a.From.Bot && a.Contact > 0 {
 			e.Kind = "application"
@@ -199,12 +217,19 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 		e.Chat = c.Chat.ID
 		e.UID = c.New.User.ID
 		e.Name = c.New.User.Name
+		e.Handle = c.New.User.Username
 		e.Actor = c.From.ID
 		e.Date = c.Date
 		switch {
 		case c.New.User.Bot:
 		case !c.Old.inside() && c.New.inside() && !c.New.admin():
 			e.Kind = "join"
+			if c.Invite != nil {
+				e.Source = c.Invite.Name
+				if e.Source == "" {
+					e.Source = digest(c.Invite.Link)[:12]
+				}
+			}
 			e.Arg = c.New.Status
 		case c.Old.inside() && !c.New.inside():
 			e.Kind = "leave"

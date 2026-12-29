@@ -20,6 +20,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,7 +70,15 @@ func createAdmin(db *sql.DB, args []string) error {
 		secret = k.Secret()
 		fmt.Println("\n请立即保存验证器密钥", secret)
 	}
-	_, err = db.Exec("INSERT INTO admin_users(username,salt,hash,totp) VALUES(?,?,?,?)", name, salt, password(pass, salt), secret)
+	var n int
+	if err = db.QueryRow("SELECT COUNT(*) FROM admin_users").Scan(&n); err != nil {
+		return err
+	}
+	role := "viewer"
+	if n == 0 {
+		role = "owner"
+	}
+	_, err = db.Exec("INSERT INTO admin_users(username,salt,hash,totp,access_role) VALUES(?,?,?,?,?)", name, salt, password(pass, salt), secret, role)
 	return err
 }
 func respond(w http.ResponseWriter, data any) {
@@ -127,8 +136,8 @@ func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var salt, hash []byte
-	var key string
-	err := s.db.QueryRowContext(r.Context(), "SELECT salt,hash,totp FROM admin_users WHERE username=?", p.User).Scan(&salt, &hash, &key)
+	var key, canonical string
+	err := s.db.QueryRowContext(r.Context(), "SELECT salt,hash,totp,username FROM admin_users WHERE username=?", p.User).Scan(&salt, &hash, &key, &canonical)
 	valid := subtle.ConstantTimeCompare(password([]byte(p.Pass), salt), hash) == 1 && err == nil
 	<-s.login
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -156,7 +165,7 @@ func (s *Service) signIn(w http.ResponseWriter, r *http.Request) {
 	ttl := s.options().SessionHours * 3600
 	token := randomID() + randomID()
 	csrf := randomID() + randomID()
-	_, err = s.db.Exec("INSERT INTO admin_sessions VALUES(?,?,?,?)", digest(token), p.User, csrf, now()+ttl)
+	_, err = s.db.Exec("INSERT INTO admin_sessions VALUES(?,?,?,?)", digest(token), canonical, csrf, now()+ttl)
 	if err != nil {
 		http.Error(w, "会话不可用", 503)
 		return
@@ -173,12 +182,13 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			limit := int64(8192)
 			if r.URL.Path == "/api/save" || r.URL.Path == "/api/keyword-test" {
-				limit = 64 << 10
+				limit = 128 << 10
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
 			next.ServeHTTP(w, r)
 		})
 	})
+	r.Get("/metrics", s.metrics)
 	r.Get("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if s.last.Load() < now()-90 || s.db.PingContext(r.Context()) != nil {
 			http.Error(w, "not ready", 503)
@@ -205,27 +215,41 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			}
 			return
 		}
+		acl, err := readAccess(r.Context(), s.db, sess.Username)
+		if err != nil {
+			http.Error(w, "无法核对授权", 403)
+			return
+		}
 		if r.Method == "GET" && r.URL.Path == "/api/review-status" {
 			id, e := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
 			var status, note string
+			var group int64
 			if e != nil || id <= 0 {
 				http.Error(w, "编号无效", 400)
 				return
 			}
-			if e = s.db.QueryRowContext(r.Context(), "SELECT status,note FROM scheduled_jobs WHERE id=? AND kind='review'", id).Scan(&status, &note); e != nil {
+			if e = s.db.QueryRowContext(r.Context(), "SELECT status,note,chat FROM scheduled_jobs WHERE id=? AND kind='review'", id).Scan(&status, &note, &group); e != nil {
 				http.Error(w, "无法获取复核结果", 503)
+				return
+			}
+			if !acl.allows(group) {
+				http.Error(w, "无此群权限", 403)
 				return
 			}
 			respond(w, Params{"status": status, "note": note})
 			return
 		}
 		if r.Method == "GET" {
-			data, err := s.list(r)
+			if !acl.canRead(strings.TrimPrefix(r.URL.Path, "/api/")) {
+				http.Error(w, "无权访问", 403)
+				return
+			}
+			data, err := s.scopedList(r, acl)
 			if err != nil {
 				http.Error(w, "查询失败", 400)
 				return
 			}
-			respond(w, Params{"csrf": sess.Csrf, "user": sess.Username, "bot": s.bot.Username, "observe": s.observe, "poll": s.last.Load(), "connections": s.db.Stats().InUse, "items": data, "defaults": defaults(), "settings": s.options()})
+			respond(w, Params{"csrf": sess.Csrf, "user": sess.Username, "role": acl.role, "bot": s.bot.Username, "observe": s.observe, "poll": s.last.Load(), "connections": s.db.Stats().InUse, "items": data, "defaults": defaults(), "settings": s.options()})
 			return
 		}
 		if r.Method != "POST" || r.Header.Get("X-CSRF-Token") != sess.Csrf {
@@ -251,6 +275,8 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			IDs            []int64
 			Expires        int64
 			Sample         string
+			User           string
+			Versions       map[int64]string
 			Version        string
 		}
 		if !parse(r, &p) {
@@ -258,6 +284,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			return
 		}
 		action := strings.TrimPrefix(r.URL.Path, "/api/")
+		if !acl.canWrite(action, p.Chat) || action == "save" && p.Rules.Community.LogChat != 0 && !acl.allows(p.Rules.Community.LogChat) {
+			http.Error(w, "没有该群或操作的权限", 403)
+			return
+		}
 		if action == "keyword-test" {
 			if len([]rune(p.Sample)) > 4096 {
 				http.Error(w, "测试文本最多 4096 字", 400)
@@ -308,6 +338,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, err.Error(), 400)
 				return
 			}
+			if p.Rules.Guard.AI && os.Getenv("LOCAL_CLASSIFIER_PORT") == "" {
+				http.Error(w, "请先配置本机分类器", 400)
+				return
+			}
 			if p.Chat >= 0 || !p.Rules.valid() || p.Rules.SelfUnmute && !p.Rules.Mute {
 				http.Error(w, "配置超出范围或群 ID 无效", 400)
 				return
@@ -329,8 +363,8 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				return
 			}
 			if offline && (p.Rules.Community.Announcement != "" || p.Rules.Community.Reports || p.Rules.Guard.Tools || p.Rules.Guard.Emergency || p.Rules.Guard.enabled() || p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
-				(p.Rules.Delete || p.Rules.Guard.Action == "delete") && !me.can(true, c.Type == "group") ||
-				(p.Rules.Guard.Action == "mute" && !p.Rules.Mute) || (p.Rules.Guard.Action == "ban" || p.Rules.Guard.Action == "kick" || p.Rules.Guard.Action == "steps" || p.Rules.Guard.RaidAt > 0 || p.Rules.Guard.Emergency) && (c.Type != "supergroup" || !me.can(false, false)) ||
+				(p.Rules.Delete || p.Rules.Guard.uses("delete") || p.Rules.Guard.CleanService) && !me.can(true, c.Type == "group") ||
+				(p.Rules.Guard.uses("mute") && !p.Rules.Mute) || (p.Rules.Guard.uses("ban") || p.Rules.Guard.uses("kick") || p.Rules.Guard.uses("steps") || p.Rules.Guard.RaidAt > 0 || p.Rules.Guard.Emergency) && (c.Type != "supergroup" || !me.can(false, false)) ||
 				(p.Rules.Verify || p.Rules.Mute) && (c.Type != "supergroup" || !me.can(false, false)) {
 				http.Error(w, "群类型不支持或机器人权限不足", 400)
 				return
@@ -348,7 +382,21 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			if err := s.fence(r.Context(), t); err != nil {
 				return err
 			}
+			var validSession bool
+			if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM admin_sessions WHERE digest=? AND expires>UNIX_TIMESTAMP() FOR SHARE)", id).Scan(&validSession); err != nil || !validSession {
+				return errConflict
+			}
 			switch action {
+			case "grant":
+				if err := grantAccess(t, sess.Username, p.User, p.Policy, p.IDs); err != nil {
+					return err
+				}
+				action = fmt.Sprintf("grant %s %.40s", p.Policy, p.User)
+			case "batch":
+				if err := queueBatch(t, p.Chat, p.IDs, p.Policy, p.Versions); err != nil {
+					return err
+				}
+				action = "batch " + p.Policy
 			case "settings":
 				if !p.Settings.valid() {
 					return errConflict
@@ -357,6 +405,9 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					return err
 				}
 			case "save":
+				if _, err := t.Exec("INSERT INTO rule_history(chat,username,rules,created) SELECT chat,?,rules,? FROM managed_groups WHERE chat=?", sess.Username, now(), p.Chat); err != nil {
+					return err
+				}
 				if !p.Rules.SelfUnmute || !p.Rules.Mute {
 					if _, err := t.Exec("UPDATE external_mutes SET prompt=0,question='',deadline=0,approved=FALSE WHERE chat=?", p.Chat); err != nil {
 						return err
@@ -567,6 +618,12 @@ func (s *Service) inspect(ctx context.Context, chat int64) (Chat, Member, error)
 const pendingSQL = "SELECT COUNT(*) FROM members WHERE chat=? AND phase IN ('held','pending','unlocking','kicking')"
 
 var views = map[string]string{
+	"history":      "SELECT id,chat,username,rules,created FROM rule_history ORDER BY id DESC",
+	"alerts":       "SELECT chat,reason,created FROM alerts ORDER BY id DESC",
+	"activity":     "SELECT * FROM (SELECT chat,day_id*86400-28800 AS created,SUM(messages) AS messages,SUM(messages>0) AS active_users,SUM(joins) AS joins,SUM(departures) AS departures,SUM(passes) AS passes FROM activity GROUP BY day_id,chat) d ORDER BY created DESC,chat",
+	"ranking":      "SELECT chat,uid,day_id*86400-28800 AS created,messages FROM activity ORDER BY day_id DESC,messages DESC,chat,uid",
+	"invites":      "SELECT chat,source,day_id*86400-28800 AS created,joins FROM invitations ORDER BY day_id DESC,joins DESC,chat,source",
+	"violations":   "SELECT * FROM (SELECT chat,reason,COUNT(*) AS amount,MAX(created) AS created FROM guard_hits GROUP BY chat,reason) d ORDER BY amount DESC,chat,reason",
 	"applications": "SELECT chat,uid,seq AS id,IF(processing>0,'processing',status) AS status,created,deadline FROM applications ORDER BY created DESC,seq DESC",
 	"tickets":      "SELECT id,chat,uid,actor,kind,msg,detail,status,created FROM tickets ORDER BY id DESC",
 	"overview": `SELECT (SELECT COUNT(*) FROM managed_groups) managed,
@@ -581,22 +638,34 @@ var views = map[string]string{
  COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='today_fail'),0) today_fail,
  COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='api_errors'),0) api_errors,
  (SELECT COUNT(*) FROM members WHERE phase='passed') passed`,
-	"legacy":     `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
-	"groups":     `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
-	"warnings":   "SELECT chat,uid,actor,reason,created,expires,revoked FROM warnings ORDER BY job DESC",
-	"lists":      "SELECT chat,uid,policy,reason,expires FROM access_list ORDER BY chat,uid",
-	"raids":      "SELECT chat,level_no,expires FROM raids ORDER BY expires DESC",
-	"hits":       "SELECT chat,uid,msg,reason,decision,created FROM guard_hits ORDER BY created DESC,chat,msg",
-	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version,c.username,c.live,c.reason,c.checked FROM members FORCE INDEX (member_list) LEFT JOIN member_checks c USING(chat,uid) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC",
+	"legacy":   `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
+	"groups":   `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
+	"warnings": "SELECT chat,uid,actor,reason,created,expires,revoked FROM warnings ORDER BY job DESC",
+	"lists":    "SELECT chat,uid,policy,reason,expires FROM access_list ORDER BY chat,uid",
+	"raids":    "SELECT chat,level_no,expires FROM raids ORDER BY expires DESC",
+	"hits":     "SELECT chat,uid,msg,reason,decision,created FROM guard_hits ORDER BY created DESC,chat,msg",
+	"members": `SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version,COALESCE(c.username,p.handle) AS username,c.live,c.reason,c.checked,p.joined_at,p.verified_at,IF(manual_until>UNIX_TIMESTAMP(),'手动',IF(owned=0,'长期限制记录',IF(owned>UNIX_TIMESTAMP(),'定时限制记录',''))) AS restriction, GREATEST(0,CAST(manual_until AS SIGNED)-CAST(UNIX_TIMESTAMP() AS SIGNED)) AS remaining,
+ IF(a.expires=0 OR a.expires>UNIX_TIMESTAMP(),a.policy,NULL) AS policy,
+ (SELECT COUNT(*) FROM warnings w WHERE w.chat=members.chat AND w.uid=members.uid AND w.revoked=0 AND w.expires>UNIX_TIMESTAMP()) AS warn_count,
+ (SELECT MAX(w.created) FROM warnings w WHERE w.chat=members.chat AND w.uid=members.uid) AS last_warning
+ FROM members FORCE INDEX (member_list)
+ LEFT JOIN member_checks c USING(chat,uid)
+ LEFT JOIN member_profiles p USING(chat,uid)
+ LEFT JOIN access_list a USING(chat,uid) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC`,
 	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
 	"actions":    "SELECT job,chat,uid,actor,action,result,created FROM moderation_actions ORDER BY job DESC",
 	"deliveries": "SELECT job,chat,msg,status,created FROM message_deliveries ORDER BY job DESC",
 	"audit":      "SELECT username,action,chat,uid,created FROM audit_logs ORDER BY id DESC",
-	"admins":     "SELECT username,IF(totp='','未启用','已启用') AS otp FROM admin_users ORDER BY username",
+	"admins":     "SELECT username,access_role,CAST(scope_ids AS CHAR) AS scope_ids,IF(totp='','未启用','已启用') AS otp FROM admin_users ORDER BY username",
 }
 
-func (s *Service) list(r *http.Request) ([]Params, error) {
-	query, ok := views[strings.TrimPrefix(r.URL.Path, "/api/")]
+func (s *Service) scopedList(r *http.Request, acl access) ([]Params, error) {
+	view := strings.TrimPrefix(r.URL.Path, "/api/")
+	if !acl.canRead(view) {
+		return nil, errConflict
+	}
+	query, ok := views[view]
+	var clauses []string
 	if !ok {
 		return nil, errConflict
 	}
@@ -608,32 +677,58 @@ func (s *Service) list(r *http.Request) ([]Params, error) {
 		if json.Unmarshal([]byte(cursor), &values) != nil {
 			return nil, errConflict
 		}
-		base, order, _ := strings.Cut(query, " ORDER BY ")
 		switch {
 		case r.URL.Path == "/api/jobs" && len(values) == 2:
-			query = base + " WHERE needs_review<? OR (needs_review=? AND id<?) ORDER BY " + order
+			clauses = append(clauses, "(needs_review<? OR (needs_review=? AND id<?))")
 			args = []any{values[0], values[0], values[1]}
 		case r.URL.Path == "/api/members" && len(values) == 4:
-			query = base + " WHERE needs_review<? OR (needs_review=? AND (stamp<? OR (stamp=? AND (chat<? OR (chat=? AND uid<?))))) ORDER BY " + order
+			clauses = append(clauses, "(needs_review<? OR (needs_review=? AND (stamp<? OR (stamp=? AND (chat<? OR (chat=? AND uid<?))))))")
 			args = []any{values[0], values[0], values[1], values[1], values[2], values[2], values[3]}
 		default:
 			return nil, errConflict
 		}
 		page = 1
 	}
+	if acl.role != "owner" {
+		if view == "overview" {
+			query = acl.overview()
+		} else {
+			field := "chat"
+			if view == "groups" {
+				field = "b.chat"
+			}
+			clauses = append(clauses, field+acl.scope())
+		}
+	}
 	if term := strings.TrimSpace(r.URL.Query().Get("q")); term != "" {
-		fields := map[string]string{"members": "chat,uid,name,phase,review_from,c.username,c.live,c.reason", "jobs": "id,chat,uid,kind,status,note", "groups": "b.chat,b.title,b.state", "hits": "chat,uid,reason,decision", "actions": "chat,uid,actor,action,result", "audit": "chat,uid,username,action", "deliveries": "job,chat,msg,status"}[strings.TrimPrefix(r.URL.Path, "/api/")]
+		fields := map[string]string{"members": "chat,uid,name,phase,review_from,c.username,p.handle,c.live,c.reason", "jobs": "id,chat,uid,kind,status,note", "groups": "b.chat,b.title,b.state", "hits": "chat,uid,reason,decision", "actions": "chat,uid,actor,action,result", "audit": "chat,uid,username,action", "deliveries": "job,chat,msg,status"}[strings.TrimPrefix(r.URL.Path, "/api/")]
 		if fields == "" || len(term) > 240 {
 			return nil, errConflict
 		}
-		base, order, _ := strings.Cut(query, " ORDER BY ")
-		if cursor != "" {
-			base = strings.Replace(base, " WHERE ", " WHERE (", 1) + ") AND "
-		} else {
-			base += " WHERE "
-		}
-		query = base + "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ', " + fields + ")))>0 ORDER BY " + order
+		clauses = append(clauses, "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ', "+fields+")))>0")
 		args = append(args, term)
+	}
+	dateField := map[string]string{"members": "stamp", "jobs": "due", "actions": "created", "audit": "created", "hits": "created", "deliveries": "created", "warnings": "created", "tickets": "created", "applications": "created", "alerts": "created", "history": "created"}[view]
+	if dateField != "" {
+		for _, limit := range []struct{ key, sign string }{{"since", ">="}, {"until", "<"}} {
+			raw := r.URL.Query().Get(limit.key)
+			if raw == "" {
+				continue
+			}
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || v <= 0 {
+				return nil, errConflict
+			}
+			clauses = append(clauses, dateField+limit.sign+"?")
+			args = append(args, v)
+		}
+	}
+	if len(clauses) > 0 {
+		idx := strings.LastIndex(query, " ORDER BY ")
+		if idx < 0 {
+			return nil, errConflict
+		}
+		query = query[:idx] + " WHERE " + strings.Join(clauses, " AND ") + query[idx:]
 	}
 	args = append(args, max(0, min(page-1, 100000))*50)
 	rows, err := s.db.QueryContext(r.Context(), query+" LIMIT 50 OFFSET ?", args...)
