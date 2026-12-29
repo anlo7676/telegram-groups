@@ -107,6 +107,7 @@ type Message struct {
 	Old                                                      int64    `json:"migrate_from_chat_id"`
 }
 type Member struct {
+	Pin      bool `json:"can_pin_messages"`
 	User     User
 	Status   string
 	Present  bool  `json:"is_member"`
@@ -162,6 +163,7 @@ type Update struct {
 
 // Event deliberately omits ordinary chat text and reply bodies.
 type Event struct {
+	Op                                             string `json:",omitempty"`
 	ReplyKey                                       string `json:",omitempty"`
 	Chat, UID, Actor, Seq, Date, Msg, Topic, Other int64
 	Kind, Arg, Name, SID, Phase                    string
@@ -254,6 +256,24 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 			}
 		case "/help", "/verify":
 			e.Kind = "help"
+		case "/ban", "/kick", "/unban", "/warn", "/unwarn", "/resetwarn", "/warns", "/delban", "/delmute", "/info", "/id", "/pin", "/unpin", "/purge", "/lock", "/unlock", "/night", "/rules":
+			e.Kind = "mod"
+			e.Op = cmd[1:]
+			e.UID = e.Actor
+			e.Msg = m.ID
+			if r != nil && r.From.ID > 0 && r.Sender == nil && !r.From.Bot {
+				e.Msg = r.ID
+				e.UID = r.From.ID
+				e.ReplyDate = r.Date
+			}
+			if len(words) > 1 {
+				if len(words) != 2 || len(words[1]) > 9 || duration(words[1], 0, 365*1440) == 0 {
+					e.Kind = ""
+					e.Op = ""
+					return m.Chat, "", e
+				}
+				e.Arg = words[1]
+			}
 		case "/mute", "/unmute", "/del":
 			if r == nil || r.Sender != nil || r.From.ID <= 0 || r.From.Bot && !(cmd == "/unmute" && r.From.ID == bot.ID) {
 				e.Kind = "usage"

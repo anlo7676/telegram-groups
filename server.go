@@ -354,7 +354,7 @@ func (s *Service) quarantinePreviousMode(ctx context.Context) error {
 		}
 		if _, err = t.Exec(`UPDATE scheduled_jobs SET status='review',updated=?,note='观察模式切换，旧任务需人工核对'
  WHERE id<=? AND status IN ('wait','running') AND kind IN
- ('join','mute','unmute','self_unmute','ask_unmute','del','kick','unlock','cancel','release','timeout','ask','review','cleanup','keyword','guard')`, now(), boundary); err != nil {
+ ('join','mute','unmute','self_unmute','ask_unmute','del','kick','unlock','cancel','release','timeout','ask','review','cleanup','keyword','guard','mod','penalty')`, now(), boundary); err != nil {
 			return err
 		}
 		if _, err = t.Exec("DELETE FROM external_mutes"); err != nil {

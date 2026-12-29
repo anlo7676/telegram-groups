@@ -110,15 +110,16 @@ func (m State) save(t *sql.Tx) error {
 type task struct {
 	*Service
 	Job
-	ctx       context.Context
-	rules     Rules
-	basic     bool
-	m         State
-	dirty     bool
-	follow    []Event
-	delivery  int64
-	appeal    *appeal
-	moderated bool
+	ctx              context.Context
+	rules            Rules
+	basic            bool
+	m                State
+	dirty            bool
+	follow           []Event
+	delivery         int64
+	appeal           *appeal
+	warnReason, undo string
+	moderated        bool
 }
 
 func (x *task) add(kind string, due int64, arg string, msg int64) {
@@ -148,6 +149,9 @@ func (x *task) finish() error {
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return errConflict
+		}
+		if err := x.finishModeration(t); err != nil {
+			return err
 		}
 		if err := x.saveAppeal(t); err != nil {
 			return err
@@ -211,7 +215,7 @@ func (x *task) send(method string, p Params, out any) error {
 		return err
 	}
 	x.moderated = method != "sendMessage" && !isMenu
-	if method == "restrictChatMember" || method == "unbanChatMember" {
+	if method == "restrictChatMember" || method == "unbanChatMember" || method == "banChatMember" {
 		if err := x.requireCurrentMember(); err != nil {
 			return errConflict
 		}
@@ -303,7 +307,7 @@ func (x *task) process() error {
 		case "join":
 			x.Kind = "seen_join"
 			return nil
-		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard":
+		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard", "mod", "penalty":
 			return nil
 		case "menu":
 			if group.ActiveAfter < 0 {
@@ -370,6 +374,9 @@ func (x *task) process() error {
 	if err != nil {
 		return err
 	}
+	if x.Kind == "mod" || x.Kind == "penalty" {
+		return x.moderate()
+	}
 	if x.Kind == "ask_unmute" || x.Kind == "self_unmute" || x.Kind == "answer" && strings.HasPrefix(x.SID, "u_") {
 		return x.handleAppeal()
 	}
@@ -381,6 +388,13 @@ func (x *task) process() error {
 	}
 	switch x.Kind {
 	case "notice", "prompt", "welcome", "receipt", "private":
+		if x.Kind == "welcome" || x.Kind == "notice" {
+			if level, err := x.raidLevel(); err != nil {
+				return err
+			} else if level >= 2 {
+				return nil
+			}
+		}
 		if x.Phase != "" && x.Kind != "receipt" && (x.Phase != x.m.Phase || x.Generation != x.m.Seq) {
 			return nil
 		}
@@ -436,6 +450,10 @@ func (x *task) process() error {
 			return nil
 		}
 		x.m.Phase = "none"
+		skip, err := x.joinPolicy()
+		if err != nil || skip {
+			return err
+		}
 		if !x.rules.Verify || x.basic {
 			return nil
 		}
@@ -553,7 +571,7 @@ func (x *task) move(t *sql.Tx) error {
 	if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
 		return err
 	}
-	for _, table := range []string{"member_checks", "managed_groups", "members", "verification_sessions"} {
+	for _, table := range []string{"access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
 		if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
 			return err
 		}

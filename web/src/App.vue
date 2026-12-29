@@ -5,7 +5,7 @@ type Row = Record<string, any>;
 const pages: Record<string, string> = {
   overview: "数据概览",
   groups: "群组管理",
-  members: "成员管理", hits:"违规记录",
+  members: "成员管理", hits:"违规记录", warnings:"违规警告",lists:"黑白名单",raids:"入群防护",
   jobs: "任务队列",
   actions: "群管操作",
   deliveries: "消息投递",
@@ -15,7 +15,7 @@ const pages: Record<string, string> = {
 };
 const titles: Record<string, string> = {
   chat: "群 ID",
-  uid: "成员 ID", live:"实时权限",reason:"原因",checked:"核对时间",decision:"策略",
+  uid: "成员 ID", live:"实时权限",reason:"原因",checked:"核对时间",decision:"策略",policy:"名单类型",expires:"到期时间",revoked:"已撤销",level_no:"防护等级",
   name: "成员",
   title: "群名称",
   kind: "类型",
@@ -85,7 +85,7 @@ const labels: Row = {
   answer: "答题",
   cleanup: "消息清理",
   welcome: "欢迎消息",
-  keyword: "关键词回复",guard:"消息审核",scan:"成员巡检",
+  keyword: "关键词回复",guard:"消息审核",mod:"群管命令",penalty:"自动处罚",black:"黑名单",white:"白名单",filter:"免审核",verify:"免验证",scan:"成员巡检",
   mute: "禁言",
   unmute: "解除禁言",
   self_unmute: "自助解禁",
@@ -120,7 +120,7 @@ const metrics = computed(() => Object.entries(rows.value[0] || {}));
 const fmt = (key: string, value: any) =>
   key === "intended_until" ? (value == null ? "—" : Number(value) === -1 ? "解除限制" : Number(value) === 0 ? "长期限制" : new Date(Number(value)*1000).toLocaleString()) :
   key === "delivery" && value === "pending" ? "待投递" :
-  ["checked","due", "stamp", "manual_until", "created"].includes(key)
+  ["expires","checked","due", "stamp", "manual_until", "created"].includes(key)
     ? value
       ? new Date(Number(value) * 1000).toLocaleString()
       : "—"
@@ -211,6 +211,14 @@ function addGroup() {
   });
 }
 function searchAll(){if(serverSearch.value)run(async()=>{query.value=search.value;await load(tab.value,1)})}
+const access = reactive({chat:"",ids:"",policy:"black",reason:"",days:0});
+function updateList(){run(async()=>{
+ const chat=Number(access.chat),ids=[...new Set(access.ids.split(/[，,\s]+/).filter(Boolean).map(Number))];
+ if(!access.chat.trim()||!Number.isSafeInteger(chat)||chat>0||!ids.length||ids.length>500||ids.some(id=>!Number.isSafeInteger(id)||id<1))throw Error("请输入有效群 ID 和 1–500 个成员 ID");
+ await ElMessageBox.confirm(`确定更新群 ${chat} 的 ${ids.length} 条名单？`,"更新名单");
+ await api("list",{chat,ids,policy:access.policy,reason:access.reason,expires:access.days?Math.floor(Date.now()/1000)+86400*access.days:0});
+ access.ids="";await load("lists",1)
+})}
 function scan(chat:number){run(async()=>{await api("scan",{chat});ElMessage.success("已提交核对，按最早核对时间处理最多 100 人")})}
 function edit(row: Row) {
   sample.value = "";
@@ -256,7 +264,9 @@ function save() {
       if (seen.has(key)) throw Error(`第 ${index + 1} 条关键词重复`);
       seen.add(key);
     }
-    if (rule.value.self_unmute && !target.value.rules?.self_unmute)
+    if (["steps","ban","kick","mute"].includes(rule.value.guard.Action) && JSON.stringify(rule.value.guard)!==JSON.stringify(target.value.rules?.guard))
+ await ElMessageBox.confirm("该策略会自动处罚普通成员，请确认已测试匹配条件和处罚顺序。","开启自动处罚");
+ if (rule.value.self_unmute && !target.value.rules?.self_unmute)
       await ElMessageBox.confirm(
         "开启后，被其他管理员禁言的成员答题通过即可恢复群组默认权限，其他个人限制也会解除。确认开启？",
         "允许成员自助解禁",
@@ -470,7 +480,14 @@ onMounted(async () => {
             ></el-form
           ></el-card
         >
-        <div class="bar">
+        <el-card v-if="tab==='lists' && !session.observe">
+ <el-form inline><el-input v-model="access.chat" placeholder="群 ID，0 为全局黑名单"/>
+ <el-input v-model="access.ids" type="textarea" placeholder="成员 ID，空格、逗号或换行分隔"/>
+ <el-input v-model="access.reason" placeholder="原因" maxlength="180"/>
+ <el-select v-model="access.policy"><el-option v-for="p in ['black','white','filter','verify','remove']" :key="p" :value="p" :label="labels[p]||'移出名单'"/></el-select>
+ 有效天数（0 永久）<el-input-number v-model="access.days" :min="0" :max="3650"/>
+ <el-button @click="updateList">更新名单</el-button></el-form></el-card>
+ <div class="bar">
           <el-button v-if="tab === 'groups'" type="primary" :disabled="session.observe" @click="addGroup">按 ID 配置</el-button>
           <el-input
             v-model="search"
@@ -577,10 +594,18 @@ onMounted(async () => {
       <el-form label-width="150px" label-position="left">
         <details v-if="rule.guard" class="policy">
  <summary>安全防护和自动核对</summary>
+ <el-checkbox v-model="rule.guard.Tools">管理员扩展命令</el-checkbox>
+ <el-checkbox v-model="rule.guard.GlobalBan">启用全局黑名单</el-checkbox>
+ <el-checkbox v-model="rule.guard.Emergency">紧急入群防护</el-checkbox>
+ <el-input type="textarea" v-model="rule.guard.RulesText" placeholder="群规 /rules"/>
+ <el-input v-model="rule.guard.Steps" placeholder="处罚顺序 warn,10m,1h,1d,kick"/>
+ <el-form-item v-for="(label,key) in {WarnDays:'警告天数（默认30）',AlertAt:'每分钟警戒人数',RaidAt:'每分钟紧急人数',RaidMinutes:'防护分钟'}" :key="key" :label="label">
+ <el-input-number :min="0" :max="key==='WarnDays'?365:1440" v-model="rule.guard[key]"/></el-form-item>
+ <small>入群阈值 0 关闭。紧急模式下暂停欢迎和群内提示，未启用验证时临时禁言新成员。自动禁言需开启手动禁言。</small>
  <el-checkbox v-model="rule.guard.AutoCheck">每小时核对待复核成员</el-checkbox>
  <el-form-item label="关键词冷却（秒）"><el-input-number v-model="rule.guard.Cooldown" :min="0" :max="86400"/></el-form-item>
  <el-form-item label="消息审核"><el-select v-model="rule.guard.Action" placeholder="关闭">
- <el-option v-for="(name,k) in { '':'关闭',log:'仅记录',review:'人工审核',delete:'删除',warn:'警告'}" :key="k" :value="k" :label="name"/></el-select></el-form-item>
+ <el-option v-for="(name,k) in { '':'关闭',log:'仅记录',review:'人工审核',delete:'删除',warn:'警告',steps:'阶梯处罚',mute:'定时禁言',kick:'移出',ban:'永久封禁'}" :key="k" :value="k" :label="name"/></el-select></el-form-item>
  <template v-if="rule.guard.Action">
  <el-checkbox v-for="(name,k) in {Links:'网址',Telegram:'TG 链接',Forward:'转发',Mentions:'提及成员',Emoji:'自定义表情',ByTopic:'话题独立计数'}" :key="k" v-model="rule.guard[k]">{{ name }}</el-checkbox>
  <el-input type="textarea" v-model="rule.guard.Words" placeholder="敏感词，每行一个"/>

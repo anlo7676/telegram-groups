@@ -67,6 +67,7 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			next = max(next, u.ID+1)
 			chat, state, e := normalize(u, s.bot)
 			var dynamicReply string
+			var guardEvent Event
 			msg := u.Message
 			if u.Edited != nil {
 				msg = u.Edited
@@ -100,9 +101,13 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 					if err != nil {
 						return err
 					}
-					if reason != "" && e.Kind == "" {
-						e = Event{Kind: "guard", Chat: chat.ID, Msg: msg.ID, UID: msg.From.ID, Date: e.Date, Seq: u.ID, Topic: msg.Topic, Arg: reason, Phase: digest(encode(g))}
+					if reason != "" {
+						guardEvent = Event{Kind: "guard", Chat: chat.ID, Msg: msg.ID, UID: msg.From.ID, Date: e.Date, Seq: u.ID, Topic: msg.Topic, Arg: reason, Phase: digest(encode(g))}
 					}
+				}
+				if guardEvent.Kind != "" && e.Kind == "" {
+					e = guardEvent
+					guardEvent = Event{}
 				}
 				if i, reply := m.match(msg.Text); i >= 0 && e.Kind == "" && u.Edited == nil && keywordCandidate(msg) {
 					k := m.rules[i]
@@ -146,6 +151,11 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			}
 			if e.Kind == "" {
 				continue
+			}
+			if guardEvent.Kind != "" {
+				if err := queue(t, guardEvent, now()); err != nil {
+					return err
+				}
 			}
 			if e.Kind == "keyword" && g.Cooldown > 0 {
 				ok, err := allowReply(t, e, g.Cooldown)
@@ -331,7 +341,7 @@ func (s *Service) flagReview(ctx context.Context, j Job) error {
 	return transact(ctx, s.db, func(t *sql.Tx) error { return flagReviewTx(ctx, t, j) })
 }
 
-const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave')"
+const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty')"
 
 func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	var status string
@@ -344,6 +354,9 @@ func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	}
 	if _, err := t.Exec("UPDATE scheduled_jobs SET payload=JSON_SET(payload,'$.Reconciled',1) WHERE id=?", j.ID); err != nil {
 		return err
+	}
+	if (j.Kind == "penalty" || j.Kind == "mod") && (j.Op == "mute" || j.Op == "raid") {
+		j.Kind = "mute"
 	}
 	switch j.Kind {
 	case "join", "ask", "cancel", "unlock", "kick", "timeout", "release", "mute", "unmute", "self_unmute", "expire", "external", "leave":
@@ -452,7 +465,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"arrivals WHERE stamp", 1}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {

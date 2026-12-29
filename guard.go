@@ -4,13 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"regexp"
 	"strings"
 	"time"
 )
 
 type Guard struct {
+	Tools, GlobalBan, Emergency                                      bool
+	WarnDays, AlertAt, RaidAt, RaidMinutes                           int
+	Steps, RulesText                                                 string
 	AutoCheck, Links, Telegram, Forward, Mentions, Emoji, ByTopic    bool
 	Pattern, Words, Action                                           string
 	Flood, Repeat, Cross, Media, Stickers, LinkLimit, Tags, Cooldown int
@@ -24,7 +26,7 @@ type groupFilter struct {
 func (g Guard) enabled() bool { return g.Action != "" }
 func (g Guard) valid() bool {
 	switch g.Action {
-	case "", "log", "delete", "review", "warn":
+	case "", "log", "delete", "review", "warn", "mute", "kick", "ban", "steps":
 	default:
 		return false
 	}
@@ -32,6 +34,9 @@ func (g Guard) valid() bool {
 		if v < 0 || v > 500 {
 			return false
 		}
+	}
+	if !g.validTools() {
+		return false
 	}
 	if len(g.Words) > 2048 || len(g.Pattern) > 512 || g.Cooldown < 0 || g.Cooldown > 86400 {
 		return false
@@ -171,6 +176,11 @@ func (x *task) guardAction() error {
 	if m.admin() || m.User.Bot || !m.inside() {
 		return nil
 	}
+	if policy, err := x.listPolicy(); err != nil {
+		return err
+	} else if policy == "white" || policy == "filter" {
+		return nil
+	}
 	res, err := x.db.ExecContext(x.ctx, "INSERT IGNORE INTO guard_hits VALUES(?,?,?,?,?,?,?)", x.ID, x.Chat, x.Msg, x.UID, x.Arg, g.Action, now())
 	if err != nil {
 		return err
@@ -186,8 +196,10 @@ func (x *task) guardAction() error {
 		return errConflict
 	case "delete":
 		return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
-	case "warn":
-		return x.deliverText(fmt.Sprintf("成员 %d，请遵守群规（%s）。", x.UID, x.Arg))
+	case "warn", "steps":
+		return x.warning(g.Action == "steps")
+	case "mute", "kick", "ban":
+		x.penalty(g.Action, "")
 	}
 	return nil
 }

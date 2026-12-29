@@ -134,7 +134,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -730,6 +730,59 @@ func TestMySQL(t *testing.T) {
 		count("SELECT COUNT(*) FROM members WHERE chat=-704 AND uid=705 AND phase='passed' AND sid=''") != 1 {
 		t.Error("review after reactivation did not respect earlier verification")
 	}
+	t.Run("moderation", func(t *testing.T) {
+		cfg := defaults()
+		cfg.Guard = Guard{Tools: true, WarnDays: 1, AlertAt: 2}
+		exec("INSERT INTO managed_groups(chat,rules) VALUES(-88662,?)", encode(cfg))
+		m := Message{ID: 3, Chat: Chat{ID: -88662, Type: "supergroup"}, From: User{ID: 11}, Date: now(), Reply: &Message{From: User{ID: 33}, ID: 1, Date: now()}, Text: "/warn"}
+		ingest(Update{ID: 88901, Message: &m}, Update{ID: 88901, Message: &m})
+		if count("SELECT COUNT(*) FROM warnings WHERE uid=33 AND revoked=0") != 1 {
+			t.Fatal("warn dedup")
+		}
+		m.From.ID = 704
+		ingest(Update{ID: 88911, Message: &m})
+		m.From.ID = 11
+		m.Reply.From.ID = 99
+		ingest(Update{ID: 88912, Message: &m})
+		if count("SELECT COUNT(*) FROM warnings WHERE chat=-88662") != 1 {
+			t.Fatal("protected target or unauthorized command")
+		}
+		m.Reply.From.ID = 33
+		m.Text = "/unwarn"
+		ingest(Update{ID: 88902, Message: &m})
+		if count("SELECT COUNT(*) FROM warnings WHERE uid=33 AND revoked=0") != 0 {
+			t.Fatal("undo")
+		}
+		request("POST", "list", encode(Params{"chat": -88662, "ids": []int64{33, 704}, "policy": "white"}), auth.CSRF, 200)
+		if count("SELECT COUNT(*) FROM access_list WHERE policy='white'") != 2 {
+			t.Fatal("batch")
+		}
+		cfg.Guard.Action = "steps"
+		cfg.Guard.Steps = "warn,10m"
+		cfg.Guard.Words = "spam"
+		exec("UPDATE managed_groups SET rules=? WHERE chat=-88662", encode(cfg))
+		m.From.ID = 705
+		m.Text = "spam"
+		m.ID = 905
+		m.Reply = nil
+		ingest(Update{ID: 88915, Message: &m}, Update{ID: 88916, Message: &m})
+		if count("SELECT COUNT(*) FROM warnings WHERE uid=705") != 1 {
+			t.Fatal("duplicate automatic penalty")
+		}
+		cfg.Guard.Action = "log"
+		exec("UPDATE managed_groups SET rules=? WHERE chat=-88662", encode(cfg))
+		m.ID++
+		m.Text = "/help spam"
+		ingest(Update{ID: 88917, Message: &m})
+		if count("SELECT COUNT(*) FROM guard_hits WHERE chat=-88662") != 2 {
+			t.Fatal("command bypassed guard")
+		}
+		bad := cfg.Guard
+		bad.Steps = "0m"
+		if bad.valid() {
+			t.Fatal("invalid penalty")
+		}
+	})
 	t.Run("guard checks", func(t *testing.T) {
 		cfg := defaults()
 		cfg.Guard = Guard{Flood: 1, Action: "log", Links: true, Cooldown: 20}

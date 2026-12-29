@@ -247,6 +247,9 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			Settings       Options
 			ConfirmPending *int
 			ConfirmOffline bool
+			Policy, Reason string
+			IDs            []int64
+			Expires        int64
 			Sample         string
 			Version        string
 		}
@@ -321,8 +324,9 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "暂时无法核对机器人权限，未修改群规则，请稍后重试", 503)
 				return
 			}
-			if offline && (p.Rules.Guard.enabled() || p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
-				p.Rules.Delete && !me.can(true, c.Type == "group") ||
+			if offline && (p.Rules.Guard.Tools || p.Rules.Guard.Emergency || p.Rules.Guard.enabled() || p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
+				(p.Rules.Delete || p.Rules.Guard.Action == "delete") && !me.can(true, c.Type == "group") ||
+				(p.Rules.Guard.Action == "mute" && !p.Rules.Mute) || (p.Rules.Guard.Action == "ban" || p.Rules.Guard.Action == "kick" || p.Rules.Guard.Action == "steps" || p.Rules.Guard.RaidAt > 0 || p.Rules.Guard.Emergency) && (c.Type != "supergroup" || !me.can(false, false)) ||
 				(p.Rules.Verify || p.Rules.Mute) && (c.Type != "supergroup" || !me.can(false, false)) {
 				http.Error(w, "群类型不支持或机器人权限不足", 400)
 				return
@@ -393,6 +397,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					}
 				}
 				if err := s.queueMenu(t, p.Chat); err != nil {
+					return err
+				}
+			case "list":
+				if err := saveList(t, p.Chat, p.IDs, p.Policy, p.Reason, p.Expires); err != nil {
 					return err
 				}
 			case "scan":
@@ -561,6 +569,9 @@ var views = map[string]string{
  (SELECT COUNT(*) FROM members WHERE phase='passed') passed`,
 	"legacy":     `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
 	"groups":     `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
+	"warnings":   "SELECT chat,uid,actor,reason,created,expires,revoked FROM warnings ORDER BY job DESC",
+	"lists":      "SELECT chat,uid,policy,reason,expires FROM access_list ORDER BY chat,uid",
+	"raids":      "SELECT chat,level_no,expires FROM raids ORDER BY expires DESC",
 	"hits":       "SELECT chat,uid,msg,reason,decision,created FROM guard_hits ORDER BY created DESC,chat,msg",
 	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version,c.username,c.live,c.reason,c.checked FROM members FORCE INDEX (member_list) LEFT JOIN member_checks c USING(chat,uid) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC",
 	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
