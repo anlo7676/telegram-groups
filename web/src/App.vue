@@ -5,7 +5,7 @@ type Row = Record<string, any>;
 const pages: Record<string, string> = {
   overview: "数据概览",
   groups: "群组管理",
-  members: "成员管理", hits:"违规记录", warnings:"违规警告",lists:"黑白名单",raids:"入群防护",
+  applications:"入群申请",tickets:"举报申诉",members: "成员管理", hits:"违规记录", warnings:"违规警告",lists:"黑白名单",raids:"入群防护",
   jobs: "任务队列",
   actions: "群管操作",
   deliveries: "消息投递",
@@ -15,7 +15,7 @@ const pages: Record<string, string> = {
 };
 const titles: Record<string, string> = {
   chat: "群 ID",
-  uid: "成员 ID", live:"实时权限",reason:"原因",checked:"核对时间",decision:"策略",policy:"名单类型",expires:"到期时间",revoked:"已撤销",level_no:"防护等级",
+  detail:"详情",deadline:"答题截止",uid: "成员 ID", live:"实时权限",reason:"原因",checked:"核对时间",decision:"策略",policy:"名单类型",expires:"到期时间",revoked:"已撤销",level_no:"防护等级",
   name: "成员",
   title: "群名称",
   kind: "类型",
@@ -85,7 +85,7 @@ const labels: Row = {
   answer: "答题",
   cleanup: "消息清理",
   welcome: "欢迎消息",
-  keyword: "关键词回复",guard:"消息审核",mod:"群管命令",penalty:"自动处罚",black:"黑名单",white:"白名单",filter:"免审核",verify:"免验证",scan:"成员巡检",
+  processing:"已提交，请核对任务",open:"待处理",manual:"人工审核",approved:"已批准",declined:"已拒绝",approve:"审批中",decline:"拒绝中",report:"举报",appeal:"申诉",ticket:"工单通知",decision:"申请处理",application:"入群申请",bulletin:"定时消息",case_action:"工单操作",keyword: "关键词回复",guard:"消息审核",mod:"群管命令",penalty:"自动处罚",black:"黑名单",white:"白名单",filter:"免审核",verify:"免验证",scan:"成员巡检",
   mute: "禁言",
   unmute: "解除禁言",
   self_unmute: "自助解禁",
@@ -219,6 +219,14 @@ function updateList(){run(async()=>{
  await api("list",{chat,ids,policy:access.policy,reason:access.reason,expires:access.days?Math.floor(Date.now()/1000)+86400*access.days:0});
  access.ids="";await load("lists",1)
 })}
+function handleCase(row:Row,policy:string){
+ const action=tab.value==='applications'?'decide':'ticket';
+ run(async()=>{
+ await ElMessageBox.confirm(`确认对群 ${row.chat} 的成员 ${row.uid} 执行「${policy}」？提交后请查看任务结果。`,"确认处理");
+ await api(action,{chat:row.chat,uid:row.uid,id:row.id,policy});
+ await refreshAfterWrite();
+ })
+}
 function scan(chat:number){run(async()=>{await api("scan",{chat});ElMessage.success("已提交核对，按最早核对时间处理最多 100 人")})}
 function edit(row: Row) {
   sample.value = "";
@@ -226,7 +234,7 @@ function edit(row: Row) {
   const source = row.rules || session.value.defaults;
   rule.value = {
     ...source,
- guard:{...source.guard},
+ guard:{...source.guard},community:{...source.community},
     keyword_enabled: !!source.keyword_enabled,
     keywords: (source.keywords || []).map((k: Row) => ({ ...k })),
   };
@@ -542,13 +550,17 @@ onMounted(async () => {
             }}</template></el-table-column
           >
           <el-table-column
-            v-if="['groups', 'members', 'jobs'].includes(tab)"
+            v-if="['groups', 'members', 'jobs','applications','tickets'].includes(tab)"
             label="操作"
             fixed="right"
             min-width="146"
           >
             <template #default="{ row }"
-              ><template v-if="tab === 'groups'"
+              ><template v-if="tab==='applications' && ['open','manual'].includes(row.status)">
+ <el-button v-for="(label,key) in {approve:'批准',decline:'拒绝'}" :key="key" link type="primary" :disabled="busy||session.observe" @click="handleCase(row,key)">{{label}}</el-button>
+ </template><template v-else-if="tab==='tickets' && row.status==='open'">
+ <el-button v-for="(label,key) in (row.kind==='report'?{delete:'删帖',warn:'警告',mute:'禁言',ban:'封禁',ignore:'忽略'}:{close:'结案'})" :key="key" link type="primary" :disabled="busy||session.observe" @click="handleCase(row,String(key))">{{label}}</el-button>
+ </template><template v-else-if="tab === 'groups'"
                 ><el-button link type="primary" @click="inspect(row)"
                   >权限检查</el-button><el-button v-if="row.rules" link :disabled="session.observe" @click="scan(row.chat)">批量核对</el-button
                 ><el-button
@@ -592,7 +604,27 @@ onMounted(async () => {
       width="min(92vw,490px)"
     >
       <el-form label-width="150px" label-position="left">
-        <details v-if="rule.guard" class="policy">
+        <details v-if="rule.community" class="policy">
+ <summary>入群申请、举报与公告</summary>
+ <el-form-item label="入群申请"><el-select v-model="rule.community.Admission" placeholder="关闭">
+ <el-option label="关闭" value=""/><el-option label="人工审批" value="manual"/><el-option label="答题通过自动批准" value="quiz"/></el-select></el-form-item>
+ <el-checkbox v-model="rule.community.Reports">启用 /report 和私聊 /appeal</el-checkbox>
+ <el-form-item label="通知群 ID"><el-input-number v-model="rule.community.LogChat" :max="0" :controls="false"/></el-form-item>
+ <el-input type="textarea" v-model="rule.community.Welcome" maxlength="900" placeholder="自定义欢迎消息"/>
+ <small>支持 {name} {username} {id} {mention} {group} {count} {time} {rules}</small>
+ <el-input v-model="rule.community.Photo" placeholder="欢迎图片 HTTPS 地址"/>
+ <el-input v-model="rule.community.Button" placeholder="按钮文字"/>
+ <el-input v-model="rule.community.Link" placeholder="按钮 HTTPS 链接"/>
+ <el-form-item label="欢迎保留秒数"><el-input-number v-model="rule.community.WelcomeTTL" :min="-1" :max="86400"/></el-form-item>
+ <small>0 默认 300 秒，-1 永久保留。</small>
+ <el-input v-model="rule.community.Farewell" placeholder="离群通知，可用 {name} 和 {id}"/>
+ <el-input type="textarea" v-model="rule.community.Announcement" maxlength="3000" placeholder="定时公告，留空关闭"/>
+ <template v-if="rule.community.Announcement">
+ <el-input v-model="rule.community.Clock" placeholder="北京时间 HH:mm"/>
+ <el-form-item label="每周几，0 每天"><el-input-number v-model="rule.community.Weekday" :min="0" :max="7"/></el-form-item>
+ <el-input v-model="rule.community.Once" placeholder="可选单次日期 YYYY-MM-DD，优先于周期"/>
+ </template></details>
+ <details v-if="rule.guard" class="policy">
  <summary>安全防护和自动核对</summary>
  <el-checkbox v-model="rule.guard.Tools">管理员扩展命令</el-checkbox>
  <el-checkbox v-model="rule.guard.GlobalBan">启用全局黑名单</el-checkbox>

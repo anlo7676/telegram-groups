@@ -331,14 +331,24 @@ func (x *task) deliverText(text string) error {
 		p["text"] = fmt.Sprintf("入群验证 · %s\n%s = ?\n请回复本条消息，剩余 %d 次，%d 秒。", title, m.Question, m.Policy.Attempts-m.Attempts, m.Deadline-now())
 		p["reply_markup"] = Params{"force_reply": true, "input_field_placeholder": "回复整数答案"}
 	case "welcome":
-		if m.Phase != "passed" || m.Stamp != x.Msg {
+		if (m.Phase != "passed" && !(m.Phase == "none" && !x.rules.Verify && x.rules.Community.Welcome != "")) || m.Stamp != x.Msg {
 			return nil
 		}
 		p["parse_mode"] = "HTML"
 		p["text"] = "欢迎 " + mention(m) + " 加入群组！"
+		if err := x.welcomeParams(p); err != nil {
+			return err
+		}
 	}
 	var result Message
-	if err := x.send("sendMessage", p, &result); err != nil {
+	method := "sendMessage"
+	if x.Kind == "welcome" && x.rules.Community.Photo != "" {
+		method = "sendPhoto"
+		p["photo"] = x.rules.Community.Photo
+		p["caption"] = p["text"]
+		delete(p, "text")
+	}
+	if err := x.send(method, p, &result); err != nil {
 		return err
 	}
 	if result.ID <= 0 {
@@ -356,7 +366,13 @@ func (x *task) deliverText(text string) error {
 		m.Prompt = result.ID
 		x.dirty = true
 	case "welcome":
-		x.add("cleanup", now()+300, "", result.ID)
+		ttl := x.rules.Community.WelcomeTTL
+		if ttl == 0 {
+			ttl = 300
+		}
+		if ttl > 0 {
+			x.add("cleanup", now()+int64(ttl), "", result.ID)
+		}
 	}
 	return nil
 }

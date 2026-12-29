@@ -15,6 +15,7 @@ import (
 var errConflict = errors.New("权限或执行结果不确定，需人工复核")
 
 type Rules struct {
+	Community      Community     `json:"community"`
 	Guard          Guard         `json:"guard"`
 	KeywordEnabled bool          `json:"keyword_enabled,omitempty"`
 	Keywords       []KeywordRule `json:"keywords,omitempty"`
@@ -34,7 +35,7 @@ func defaults() Rules {
 	return Rules{Default: 10, Max: 10080, Minutes: 5, Attempts: 3, Failure: "hold", Cooldown: 1}
 }
 func (r Rules) valid() bool {
-	return r.Guard.valid() && r.Default > 0 && r.Default <= r.Max && r.Max <= 10080 && r.Minutes > 0 && r.Minutes <= 1440 && r.Attempts > 0 && r.Attempts <= 20 && (r.Failure == "hold" || r.Failure == "kick") && r.Cooldown >= 0 && r.Cooldown <= 1440
+	return r.Community.valid() && r.Guard.valid() && r.Default > 0 && r.Default <= r.Max && r.Max <= 10080 && r.Minutes > 0 && r.Minutes <= 1440 && r.Attempts > 0 && r.Attempts <= 20 && (r.Failure == "hold" || r.Failure == "kick") && r.Cooldown >= 0 && r.Cooldown <= 1440
 }
 
 type State struct {
@@ -95,6 +96,7 @@ func (m State) save(t *sql.Tx) error {
 		return err
 	}
 	// A verification snapshot does not need the group's auto-replies.
+	m.Policy.Community = Community{}
 	m.Policy.Guard = Guard{}
 	m.Policy.Keywords = nil
 	m.Policy.KeywordEnabled = false
@@ -110,16 +112,17 @@ func (m State) save(t *sql.Tx) error {
 type task struct {
 	*Service
 	Job
-	ctx              context.Context
-	rules            Rules
-	basic            bool
-	m                State
-	dirty            bool
-	follow           []Event
-	delivery         int64
-	appeal           *appeal
-	warnReason, undo string
-	moderated        bool
+	ctx               context.Context
+	rules             Rules
+	basic             bool
+	m                 State
+	dirty             bool
+	follow            []Event
+	delivery          int64
+	appeal            *appeal
+	applicationResult string
+	warnReason, undo  string
+	moderated         bool
 }
 
 func (x *task) add(kind string, due int64, arg string, msg int64) {
@@ -149,6 +152,9 @@ func (x *task) finish() error {
 		}
 		if n, _ := res.RowsAffected(); n != 1 {
 			return errConflict
+		}
+		if err := x.finishCommunity(t); err != nil {
+			return err
 		}
 		if err := x.finishModeration(t); err != nil {
 			return err
@@ -204,7 +210,16 @@ func (x *task) send(method string, p Params, out any) error {
 		if n, _ := res.RowsAffected(); n != 1 {
 			return errConflict
 		}
-		if method == "sendMessage" {
+		if method == "approveChatJoinRequest" || method == "declineChatJoinRequest" {
+			var active bool
+			if err = t.QueryRow("SELECT (processing=0 OR processing=?) FROM applications WHERE sid=? FOR UPDATE", x.ID, x.SID).Scan(&active); err != nil || !active {
+				return errConflict
+			}
+			if _, err = t.Exec("UPDATE applications SET processing=? WHERE sid=?", x.ID, x.SID); err != nil {
+				return err
+			}
+		}
+		if method == "sendMessage" || method == "sendPhoto" {
 			_, err = t.Exec("INSERT INTO message_deliveries(job,chat,status,created) VALUES(?,?,'sending',?) ON DUPLICATE KEY UPDATE status='sending'", x.ID, p["chat_id"], now())
 		} else if !isMenu {
 			_, err = t.Exec("INSERT INTO moderation_actions VALUES(?,?,?,?,?,'sending',?) ON DUPLICATE KEY UPDATE result='sending'", x.ID, x.Chat, x.UID, x.Actor, method, now())
@@ -214,7 +229,7 @@ func (x *task) send(method string, p Params, out any) error {
 	if err != nil {
 		return err
 	}
-	x.moderated = method != "sendMessage" && !isMenu
+	x.moderated = method != "sendMessage" && method != "sendPhoto" && !isMenu
 	if method == "restrictChatMember" || method == "unbanChatMember" || method == "banChatMember" {
 		if err := x.requireCurrentMember(); err != nil {
 			return errConflict
@@ -257,7 +272,7 @@ func (x *task) process() error {
 		return x.clearMenu()
 	case "resolve":
 		e := x.Event
-		err := resolvePrompt(x.db.QueryRowContext(x.ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg), &e)
+		err := resolvePrompt(x.db.QueryRowContext(x.ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg, e.UID, e.Msg), &e)
 		if errors.Is(err, sql.ErrNoRows) {
 			if e.Arg != "" {
 				x.add("plain", 0, "题目已过期，请重新发送 /verify 或 /unmute。", 0)
@@ -307,7 +322,7 @@ func (x *task) process() error {
 		case "join":
 			x.Kind = "seen_join"
 			return nil
-		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard", "mod", "penalty":
+		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard", "mod", "penalty", "case_action", "application", "ticket", "decision", "bulletin", "farewell":
 			return nil
 		case "menu":
 			if group.ActiveAfter < 0 {
@@ -316,6 +331,15 @@ func (x *task) process() error {
 		}
 	}
 	switch x.Kind {
+	case "application", "decision", "ticket", "bulletin", "farewell":
+		return x.communityTask()
+	case "answer":
+		if strings.HasPrefix(x.SID, "j_") {
+			if group.ActiveAfter < 0 {
+				return nil
+			}
+			return x.communityTask()
+		}
 	case "guard":
 		return x.guardAction()
 	case "keyword":
@@ -373,6 +397,27 @@ func (x *task) process() error {
 	x.m, err = x.state(x.ctx, x.Chat, x.UID)
 	if err != nil {
 		return err
+	}
+	if x.Kind == "case_action" {
+		if !x.rules.Community.Reports || x.Date < now()-120 || x.m.Stamp >= x.Generation {
+			return nil
+		}
+		target, err := x.api.member(x.ctx, x.Chat, x.UID)
+		if err != nil {
+			return err
+		}
+		if target.admin() || target.User.Bot || !target.inside() {
+			return nil
+		}
+		switch x.Op {
+		case "delete":
+			return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
+		case "warn":
+			return x.warning(false)
+		case "mute", "ban":
+			x.penalty(x.Op, "")
+		}
+		return nil
 	}
 	if x.Kind == "mod" || x.Kind == "penalty" {
 		return x.moderate()
@@ -447,6 +492,9 @@ func (x *task) process() error {
 		x.cleanup()
 		x.m = State{Chat: x.Chat, UID: x.UID, Phase: "left", Name: x.Name, Owned: -1, Stamp: x.Date, Seq: x.Seq}
 		if x.Kind == "leave" {
+			if x.rules.Community.Farewell != "" {
+				x.follow = append(x.follow, Event{Chat: x.Chat, UID: x.UID, Kind: "farewell", Name: x.Name, Date: x.Date})
+			}
 			return nil
 		}
 		x.m.Phase = "none"
@@ -455,6 +503,9 @@ func (x *task) process() error {
 			return err
 		}
 		if !x.rules.Verify || x.basic {
+			if x.rules.Community.Welcome != "" && x.Arg == "member" {
+				x.add("welcome", 0, "", x.Date)
+			}
 			return nil
 		}
 		if x.Arg == "restricted" {
@@ -571,7 +622,7 @@ func (x *task) move(t *sql.Tx) error {
 	if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
 		return err
 	}
-	for _, table := range []string{"access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
+	for _, table := range []string{"tickets", "access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
 		if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
 			return err
 		}

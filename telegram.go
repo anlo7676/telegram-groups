@@ -107,6 +107,7 @@ type Message struct {
 	Old                                                      int64    `json:"migrate_from_chat_id"`
 }
 type Member struct {
+	Invite   bool `json:"can_invite_users"`
 	Pin      bool `json:"can_pin_messages"`
 	User     User
 	Status   string
@@ -153,9 +154,16 @@ type Change struct {
 	Old  Member `json:"old_chat_member"`
 	New  Member `json:"new_chat_member"`
 }
+type JoinRequest struct {
+	Chat    Chat
+	From    User
+	Contact int64 `json:"user_chat_id"`
+	Date    int64
+}
 type Update struct {
-	Edited  *Message `json:"edited_message"`
-	ID      int64    `json:"update_id"`
+	Request *JoinRequest `json:"chat_join_request"`
+	Edited  *Message     `json:"edited_message"`
+	ID      int64        `json:"update_id"`
 	Message *Message
 	Me      *Change `json:"my_chat_member"`
 	Change  *Change `json:"chat_member"`
@@ -174,6 +182,16 @@ type Event struct {
 
 func normalize(u Update, bot User) (Chat, string, Event) {
 	e := Event{Seq: u.ID}
+	if a := u.Request; a != nil {
+		if a.Chat.ID < 0 && a.From.ID > 0 && !a.From.Bot && a.Contact > 0 {
+			e.Kind = "application"
+			e.Chat = a.Chat.ID
+			e.UID = a.From.ID
+			e.Actor = a.Contact
+			e.Date = a.Date
+		}
+		return a.Chat, "", e
+	}
 	if c := u.Me; c != nil {
 		return c.Chat, c.New.Status, e
 	}
@@ -229,6 +247,13 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 	if m.Chat.Type == "private" && m.Chat.ID == m.From.ID {
 		e.UID = e.Actor
 		switch {
+		case cmd == "/appeal" && len(words) >= 3:
+			id, err := strconv.ParseInt(words[1], 10, 64)
+			if err == nil && id < 0 {
+				e.Chat = id
+				e.Kind = "appeal"
+				e.Arg = strings.Join(words[2:], " ")
+			}
 		case cmd == "/unmute" && len(words) == 1:
 			e.Kind = "choose_unmute"
 		case cmd == "/start" && len(words) == 2 && strings.HasPrefix(words[1], "u_") && len(words[1]) == 34:
@@ -256,6 +281,12 @@ func normalize(u Update, bot User) (Chat, string, Event) {
 			}
 		case "/help", "/verify":
 			e.Kind = "help"
+		case "/report":
+			if r != nil && r.From.ID > 0 && r.From.ID != m.From.ID && r.Sender == nil && !r.From.Bot && r.ID > 0 {
+				e.Kind = "report"
+				e.UID = r.From.ID
+				e.Msg = r.ID
+			}
 		case "/ban", "/kick", "/unban", "/warn", "/unwarn", "/resetwarn", "/warns", "/delban", "/delmute", "/info", "/id", "/pin", "/unpin", "/purge", "/lock", "/unlock", "/night", "/rules":
 			e.Kind = "mod"
 			e.Op = cmd[1:]

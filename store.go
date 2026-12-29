@@ -169,8 +169,17 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			if dynamicReply != "" {
 				e.ReplyKey = s.cacheReply(dynamicReply)
 			}
+			if e.Kind == "application" || e.Kind == "appeal" || e.Kind == "report" {
+				ok, err := acceptCommunity(t, &e)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+			}
 			if e.Kind == "answer" {
-				err := resolvePrompt(t.QueryRowContext(ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg), &e)
+				err := resolvePrompt(t.QueryRowContext(ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg, e.UID, e.Msg), &e)
 				if errors.Is(err, sql.ErrNoRows) {
 					// The user may answer between sendMessage and committing its message ID.
 					e.Kind = "resolve"
@@ -192,7 +201,7 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 	})
 }
 
-const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0 UNION ALL SELECT chat,sid FROM external_mutes WHERE uid=? AND prompt=? AND prompt>0"
+const promptSQL = "SELECT s.chat,s.sid FROM verification_prompts p JOIN verification_sessions s ON s.sid=p.sid WHERE p.uid=? AND p.msg=? AND s.ended=0 UNION ALL SELECT chat,sid FROM external_mutes WHERE uid=? AND prompt=? AND prompt>0 UNION ALL SELECT chat,sid FROM applications WHERE uid=? AND prompt=? AND prompt>0 AND status='open'"
 
 func resolvePrompt(row *sql.Row, e *Event) error { return row.Scan(&e.Chat, &e.SID) }
 
@@ -203,7 +212,7 @@ func (s *Service) poll(ctx context.Context) {
 		cursor, err := repository.New(s.db).GetCursor(ctx, s.bot.ID)
 		var list []Update
 		if err == nil {
-			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "edited_message", "chat_member", "my_chat_member"}}, &list)
+			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "edited_message", "chat_join_request", "chat_member", "my_chat_member"}}, &list)
 		}
 		if err == nil {
 			err = s.ingest(ctx, list)
@@ -465,7 +474,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"arrivals WHERE stamp", 1}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"tickets WHERE created", o.LogDays}, {"applications WHERE deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 1}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {

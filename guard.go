@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"log/slog"
 	"regexp"
 	"strings"
 	"time"
@@ -247,6 +248,11 @@ func (s *Service) maintenance(ctx context.Context) {
 				var r Rules
 				if rows.Scan(&chat, &raw) != nil || json.Unmarshal(raw, &r) != nil {
 					continue
+				}
+				if r.Community.Announcement != "" {
+					if err := s.schedule(ctx, chat, r.Community, time.Now()); err != nil {
+						slog.Warn("schedule failed", "chat", chat)
+					}
 				}
 				if r.Guard.AutoCheck {
 					_ = transact(ctx, s.db, func(t *sql.Tx) error {

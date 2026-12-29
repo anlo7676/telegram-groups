@@ -64,6 +64,8 @@ const { chromium } = require("playwright-core");
         await box.locator(".el-button--primary").click();
         const save=page.getByRole("button", {name:"保存规则"});
         await save.waitFor();
+        await page.getByText("入群申请、举报与公告").click();
+        await page.getByPlaceholder("自定义欢迎消息").fill("你好 {name}");
         await page.locator(".el-dialog .el-switch").first().click();
         await page.getByPlaceholder("关键词，如 群规").fill("群规");
         await page.getByPlaceholder("回复内容（纯文本）").fill("请查看置顶");
@@ -91,6 +93,7 @@ const { chromium } = require("playwright-core");
         await box.locator("input").fill("-1");
         await box.locator(".el-button--primary").click();
         await page.getByPlaceholder("关键词，如 群规").waitFor();
+        if(await page.getByPlaceholder("自定义欢迎消息").inputValue()!=="你好 {name}") throw Error("welcome not saved");
         if (await page.getByPlaceholder("回复内容（纯文本）").first().inputValue() !== "请查看置顶" ||
             await second.getByPlaceholder("如 ^查询(.+)$").inputValue() !== "^查询(.+)$")
           throw Error("keyword reply not persisted");

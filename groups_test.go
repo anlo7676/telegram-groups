@@ -134,7 +134,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -730,6 +730,7 @@ func TestMySQL(t *testing.T) {
 		count("SELECT COUNT(*) FROM members WHERE chat=-704 AND uid=705 AND phase='passed' AND sid=''") != 1 {
 		t.Error("review after reactivation did not respect earlier verification")
 	}
+	t.Run("community", func(t *testing.T) { s.last.Store(now()); testCommunity(t, s, db, ingest, drain) })
 	t.Run("moderation", func(t *testing.T) {
 		cfg := defaults()
 		cfg.Guard = Guard{Tools: true, WarnDays: 1, AlertAt: 2}

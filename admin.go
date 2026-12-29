@@ -324,7 +324,11 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "暂时无法核对机器人权限，未修改群规则，请稍后重试", 503)
 				return
 			}
-			if offline && (p.Rules.Guard.Tools || p.Rules.Guard.Emergency || p.Rules.Guard.enabled() || p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
+			if p.Rules.Community.Admission != "" && (!me.Invite && me.Status != "creator" || c.Type != "supergroup") {
+				http.Error(w, "入群审批需要超级群邀请权限", 400)
+				return
+			}
+			if offline && (p.Rules.Community.Announcement != "" || p.Rules.Community.Reports || p.Rules.Guard.Tools || p.Rules.Guard.Emergency || p.Rules.Guard.enabled() || p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
 				(p.Rules.Delete || p.Rules.Guard.Action == "delete") && !me.can(true, c.Type == "group") ||
 				(p.Rules.Guard.Action == "mute" && !p.Rules.Mute) || (p.Rules.Guard.Action == "ban" || p.Rules.Guard.Action == "kick" || p.Rules.Guard.Action == "steps" || p.Rules.Guard.RaidAt > 0 || p.Rules.Guard.Emergency) && (c.Type != "supergroup" || !me.can(false, false)) ||
 				(p.Rules.Verify || p.Rules.Mute) && (c.Type != "supergroup" || !me.can(false, false)) {
@@ -397,6 +401,14 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					}
 				}
 				if err := s.queueMenu(t, p.Chat); err != nil {
+					return err
+				}
+			case "decide":
+				if err := decide(t, p.Chat, p.UID, p.ID, p.Policy); err != nil {
+					return err
+				}
+			case "ticket":
+				if err := ticketAction(t, p.Chat, p.ID, p.Policy); err != nil {
 					return err
 				}
 			case "list":
@@ -555,6 +567,8 @@ func (s *Service) inspect(ctx context.Context, chat int64) (Chat, Member, error)
 const pendingSQL = "SELECT COUNT(*) FROM members WHERE chat=? AND phase IN ('held','pending','unlocking','kicking')"
 
 var views = map[string]string{
+	"applications": "SELECT chat,uid,seq AS id,IF(processing>0,'processing',status) AS status,created,deadline FROM applications ORDER BY created DESC,seq DESC",
+	"tickets":      "SELECT id,chat,uid,actor,kind,msg,detail,status,created FROM tickets ORDER BY id DESC",
 	"overview": `SELECT (SELECT COUNT(*) FROM managed_groups) managed,
  (SELECT COUNT(*) FROM members WHERE phase='review') review,
  (SELECT COUNT(*) FROM members WHERE phase IN('pending','held')) waiting,
