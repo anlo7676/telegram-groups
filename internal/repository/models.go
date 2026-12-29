@@ -136,6 +136,7 @@ type ManagedGroup struct {
 	Chat        int64
 	Rules       json.RawMessage
 	ActiveAfter int64
+	Revision    int64
 }
 
 type Member struct {
@@ -157,12 +158,15 @@ type Member struct {
 }
 
 type MemberCheck struct {
-	Chat     int64
-	Uid      int64
-	Username string
-	Live     string
-	Reason   string
-	Checked  int64
+	Chat        int64
+	Uid         int64
+	Username    string
+	Live        string
+	Reason      string
+	Checked     int64
+	LastAttempt int64
+	Failures    int32
+	NextCheck   int64
 }
 
 type MemberProfile struct {
@@ -203,6 +207,13 @@ type PollingState struct {
 	LastOk int64
 }
 
+type PurgeMessage struct {
+	Chat  int64
+	Uid   int64
+	Msg   int64
+	Stamp int64
+}
+
 type Raid struct {
 	Chat    int64
 	LevelNo int32
@@ -214,6 +225,13 @@ type ReplyLimit struct {
 	Uid    int64
 	RuleID string
 	Stamp  int64
+}
+
+type ReviewMonitor struct {
+	ID       int8
+	Amount   int64
+	LastID   int64
+	Notified int64
 }
 
 type RuleHistory struct {

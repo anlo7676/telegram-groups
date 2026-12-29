@@ -144,7 +144,7 @@ func (x *task) warning(steps bool) error {
 	if steps {
 		policy := x.rules.Guard.Steps
 		if policy == "" {
-			policy = "warn,10m,1h,1d,kick"
+			policy = defaultSteps
 		}
 		items := strings.Split(policy, ",")
 		step := items[min(n, len(items)-1)]
@@ -357,7 +357,7 @@ func (x *task) moderate() error {
 	return nil
 }
 func (x *task) purge() error {
-	rows, err := x.db.QueryContext(x.ctx, "SELECT msg FROM traffic WHERE chat=? AND uid=? AND msg>=? AND stamp>? ORDER BY msg LIMIT 100", x.Chat, x.UID, x.Msg, now()-47*3600)
+	rows, err := x.db.QueryContext(x.ctx, "SELECT msg FROM purge_messages WHERE chat=? AND uid=? AND msg>=? AND stamp>? ORDER BY msg LIMIT 100", x.Chat, x.UID, x.Msg, now()-47*3600)
 	if err != nil {
 		return err
 	}
@@ -370,8 +370,16 @@ func (x *task) purge() error {
 		}
 		ids = append(ids, id)
 	}
-	if err = rows.Err(); err != nil || len(ids) == 0 {
+	if err = rows.Err(); err != nil {
 		return err
 	}
-	return x.send("deleteMessages", Params{"chat_id": x.Chat, "message_ids": ids}, nil)
+	if len(ids) == 0 {
+		x.add("plain", 0, "未找到最近 47 小时内可清理的消息。", 0)
+		return nil
+	}
+	if err = x.send("deleteMessages", Params{"chat_id": x.Chat, "message_ids": ids}, nil); err != nil {
+		return err
+	}
+	x.add("plain", 0, fmt.Sprintf("找到并提交删除 %d 条消息，Telegram 已接受批量请求。", len(ids)), 0)
+	return nil
 }

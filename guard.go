@@ -255,7 +255,7 @@ func (x *task) recordCheck(live Member) error {
 			why = "长期限制，缺少操作回执"
 		}
 	}
-	_, err := x.db.ExecContext(x.ctx, "INSERT INTO member_checks VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE username=VALUES(username),live=VALUES(live),reason=VALUES(reason),checked=VALUES(checked)", x.Chat, x.UID, live.User.Username, live.Status, why, now())
+	_, err := x.db.ExecContext(x.ctx, "INSERT INTO member_checks(chat,uid,username,live,reason,checked,last_attempt) VALUES(?,?,?,?,?,?,UNIX_TIMESTAMP()) ON DUPLICATE KEY UPDATE username=VALUES(username),live=VALUES(live),reason=VALUES(reason),checked=VALUES(checked),last_attempt=UNIX_TIMESTAMP(),failures=0,next_check=0", x.Chat, x.UID, live.User.Username, live.Status, why, now())
 	if err == nil && live.User.Name != "" {
 		x.m.Name = live.User.Name
 		_, err = x.db.ExecContext(x.ctx, "UPDATE members SET name=? WHERE chat=? AND uid=? AND revision=?", x.m.Name, x.Chat, x.UID, x.m.Revision)
@@ -268,9 +268,9 @@ func scanMembers(t *sql.Tx, chat, uid int64, auto bool) error {
 		cutoff = now() - 3600
 	}
 	_, err := t.Exec(`INSERT INTO scheduled_jobs(chat,uid,kind,payload,due,updated)
- SELECT m.chat,m.uid,'scan',JSON_OBJECT('Kind','scan','Chat',m.chat,'UID',m.uid,'Phase','review','Generation',m.revision),UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
+ SELECT m.chat,m.uid,'scan',JSON_OBJECT('Kind','scan','Op',IF(?,'auto','manual'),'Chat',m.chat,'UID',m.uid,'Phase','review','Generation',m.revision),UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
  FROM members m LEFT JOIN member_checks c ON c.chat=m.chat AND c.uid=m.uid
- WHERE m.chat=? AND (?=0 OR m.uid=?) AND m.phase='review' AND COALESCE(c.checked,0)<? AND NOT EXISTS(SELECT 1 FROM scheduled_jobs j WHERE j.chat=m.chat AND j.uid=m.uid AND j.kind IN ('review','scan') AND j.status IN('wait','running','sending')) ORDER BY COALESCE(c.checked,0) LIMIT 100`, chat, uid, uid, cutoff)
+ WHERE m.chat=? AND (?=0 OR m.uid=?) AND m.phase='review' AND COALESCE(c.checked,0)<? AND (NOT ? OR COALESCE(c.next_check,0)<=UNIX_TIMESTAMP()) AND NOT EXISTS(SELECT 1 FROM scheduled_jobs j WHERE j.chat=m.chat AND j.uid=m.uid AND j.kind IN ('review','scan') AND j.status IN('wait','running','sending')) ORDER BY COALESCE(c.last_attempt,0),m.uid LIMIT 100`, auto, chat, uid, uid, cutoff, auto)
 	return err
 }
 func (s *Service) maintenance(ctx context.Context) {

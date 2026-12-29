@@ -266,18 +266,20 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			return
 		}
 		var p struct {
-			Chat, UID, ID  int64
-			Rules          Rules
-			Settings       Options
-			ConfirmPending *int
-			ConfirmOffline bool
-			Policy, Reason string
-			IDs            []int64
-			Expires        int64
-			Sample         string
-			User           string
-			Versions       map[int64]string
-			Version        string
+			Chat, UID, ID          int64
+			Rules                  Rules
+			Settings               Options
+			ConfirmPending         *int
+			ConfirmOffline         bool
+			Revision               *int64
+			ConfirmSensitive, Bulk bool
+			Policy, Reason         string
+			IDs                    []int64
+			Expires                int64
+			Sample                 string
+			User                   string
+			Versions               map[int64]string
+			Version                string
 		}
 		if !parse(r, &p) {
 			http.Error(w, "请求参数错误", 400)
@@ -309,9 +311,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "无法检查机器人权限", 400)
 				return
 			}
+			var revision int64
 			var existing json.RawMessage
 			var pending int
-			if err = s.db.QueryRowContext(r.Context(), "SELECT rules FROM managed_groups WHERE chat=?", p.Chat).Scan(&existing); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if err = s.db.QueryRowContext(r.Context(), "SELECT rules,revision FROM managed_groups WHERE chat=?", p.Chat).Scan(&existing, &revision); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				http.Error(w, "读取配置失败", 503)
 				return
 			}
@@ -319,7 +322,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "读取成员失败", 503)
 				return
 			}
-			respond(w, Params{"rules": existing, "pending": pending, "title": chat.Title, "type": chat.Type, "status": me.Status, "delete": me.can(true, chat.Type == "group"), "restrict": me.can(false, false) && chat.Type == "supergroup"})
+			respond(w, Params{"revision": revision, "rules": existing, "pending": pending, "title": chat.Title, "type": chat.Type, "status": me.Status, "delete": me.can(true, chat.Type == "group"), "restrict": me.can(false, false) && chat.Type == "supergroup"})
 			return
 		}
 		if s.observe {
@@ -334,6 +337,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 		var offline bool
 		var reviewID int64
 		if action == "save" {
+			if e := p.Rules.validateActions(); e != nil {
+				http.Error(w, e.Error(), 400)
+				return
+			}
 			if err := p.Rules.validateKeywords(); err != nil {
 				http.Error(w, err.Error(), 400)
 				return
@@ -405,6 +412,9 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					return err
 				}
 			case "save":
+				if e := checkRevision(t, p.Chat, p.Revision, p.Rules, p.ConfirmSensitive, p.Bulk); e != nil {
+					return e
+				}
 				if _, err := t.Exec("INSERT INTO rule_history(chat,username,rules,created) SELECT chat,?,rules,? FROM managed_groups WHERE chat=?", sess.Username, now(), p.Chat); err != nil {
 					return err
 				}
@@ -438,7 +448,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					return err
 				}
 				if _, err := t.Exec(`INSERT INTO managed_groups(chat,rules) VALUES(?,?)
-       ON DUPLICATE KEY UPDATE active_after=IF(active_after<0,UNIX_TIMESTAMP(),active_after),rules=?`, p.Chat, encode(p.Rules), encode(p.Rules)); err != nil {
+       ON DUPLICATE KEY UPDATE revision=revision+1,active_after=IF(active_after<0,UNIX_TIMESTAMP(),active_after),rules=?`, p.Chat, encode(p.Rules), encode(p.Rules)); err != nil {
 					return err
 				}
 				if pending > 0 {
@@ -512,6 +522,10 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			return err
 		})
 		if err != nil {
+			if errors.Is(err, errVersion) || errors.Is(err, errSensitive) {
+				http.Error(w, err.Error(), 409)
+				return
+			}
 			http.Error(w, "操作未完成，请核对数据", 409)
 			return
 		}
@@ -579,7 +593,7 @@ func disableOffline(t *sql.Tx, chat int64, rules Rules, status string) error {
 	if _, err := t.Exec("UPDATE bot_chats SET state=?,stamp=GREATEST(stamp,?) WHERE chat=?", status, now(), chat); err != nil {
 		return err
 	}
-	if _, err := t.Exec("UPDATE managed_groups SET rules=?, active_after=-1 WHERE chat=?", encode(rules), chat); err != nil {
+	if _, err := t.Exec("UPDATE managed_groups SET revision=revision+1,rules=?, active_after=-1 WHERE chat=?", encode(rules), chat); err != nil {
 		return err
 	}
 	if _, err := t.Exec("UPDATE applications SET status='check',processing=0 WHERE chat=? AND (processing<>0 OR status IN ('approve','decline'))", chat); err != nil {
@@ -645,12 +659,12 @@ var views = map[string]string{
  COALESCE((SELECT amount FROM daily_metrics WHERE day_id=FLOOR((UNIX_TIMESTAMP()+28800)/86400) AND event_type='api_errors'),0) api_errors,
  (SELECT COUNT(*) FROM members WHERE phase='passed') passed`,
 	"legacy":   `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
-	"groups":   `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
+	"groups":   `SELECT b.chat,b.title,b.kind,b.state,g.rules,COALESCE(g.revision,0) revision,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
 	"warnings": "SELECT chat,uid,actor,reason,created,expires,revoked FROM warnings ORDER BY job DESC",
 	"lists":    "SELECT chat,uid,policy,reason,expires FROM access_list ORDER BY chat,uid",
 	"raids":    "SELECT chat,level_no,expires FROM raids ORDER BY expires DESC",
 	"hits":     "SELECT chat,uid,msg,reason,decision,created FROM guard_hits ORDER BY created DESC,chat,msg",
-	"members": `SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version,COALESCE(c.username,p.handle) AS username,c.live,c.reason,c.checked,p.joined_at,p.verified_at,IF(manual_until>UNIX_TIMESTAMP(),'手动',IF(owned=0,'长期限制记录',IF(owned>UNIX_TIMESTAMP(),'定时限制记录',''))) AS restriction, GREATEST(0,CAST(manual_until AS SIGNED)-CAST(UNIX_TIMESTAMP() AS SIGNED)) AS remaining,
+	"members": `SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version,COALESCE(c.username,p.handle) AS username,c.live,c.reason,c.checked,c.failures,c.last_attempt,c.next_check,p.joined_at,p.verified_at,IF(manual_until>UNIX_TIMESTAMP(),'手动',IF(owned=0,'长期限制记录',IF(owned>UNIX_TIMESTAMP(),'定时限制记录',''))) AS restriction, GREATEST(0,CAST(manual_until AS SIGNED)-CAST(UNIX_TIMESTAMP() AS SIGNED)) AS remaining,
  IF(a.expires=0 OR a.expires>UNIX_TIMESTAMP(),a.policy,NULL) AS policy,
  (SELECT COUNT(*) FROM warnings w WHERE w.chat=members.chat AND w.uid=members.uid AND w.revoked=0 AND w.expires>UNIX_TIMESTAMP()) AS warn_count,
  (SELECT MAX(w.created) FROM warnings w WHERE w.chat=members.chat AND w.uid=members.uid) AS last_warning

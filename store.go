@@ -103,6 +103,11 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 				if m.after == 0 || e.Date > m.after {
 					g = m.guard
 				}
+				if g.Tools && u.Edited == nil {
+					if _, err := t.Exec("INSERT IGNORE INTO purge_messages VALUES(?,?,?,?)", msg.Chat.ID, msg.From.ID, msg.ID, msg.Date); err != nil {
+						return err
+					}
+				}
 				if g.enabled() {
 					reason, err := g.inspect(t, msg, u.Edited != nil)
 					if err != nil {
@@ -389,7 +394,7 @@ func (s *Service) flagReview(ctx context.Context, j Job) error {
 	return transact(ctx, s.db, func(t *sql.Tx) error { return flagReviewTx(ctx, t, j) })
 }
 
-const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty','batch','case_action','decision','answer')"
+const transitionKinds = "('join','ask','cancel','unlock','kick','timeout','release','mute','unmute','self_unmute','expire','external','leave','mod','penalty','batch','case_action','decision','answer','scan')"
 
 func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	var status string
@@ -402,6 +407,9 @@ func flagReviewTx(ctx context.Context, t *sql.Tx, j Job) error {
 	}
 	if _, err := t.Exec("UPDATE scheduled_jobs SET payload=JSON_SET(payload,'$.Reconciled',1) WHERE id=?", j.ID); err != nil {
 		return err
+	}
+	if j.Kind == "scan" {
+		return failScan(t, j)
 	}
 	if err := reconcileFailure(t, j); err != nil {
 		return err
@@ -519,7 +527,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"alerts WHERE created", o.LogDays}, {"rule_history WHERE created", o.AuditDays}, {"tickets WHERE created", o.LogDays}, {"applications WHERE deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 8}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"alerts WHERE created", o.LogDays}, {"rule_history WHERE created", o.AuditDays}, {"tickets WHERE created", o.LogDays}, {"applications WHERE deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 8}, {"purge_messages WHERE stamp", 2}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {

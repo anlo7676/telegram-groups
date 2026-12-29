@@ -138,7 +138,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("member_profiles activity invitations alerts rule_history tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("review_monitor purge_messages member_profiles activity invitations alerts rule_history tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -528,6 +528,16 @@ func TestMySQL(t *testing.T) {
 	var cookie *http.Cookie
 	request := func(method, path, body, csrf string, status int) string {
 		t.Helper()
+		if path == "save" {
+			var payload map[string]any
+			if json.Unmarshal([]byte(body), &payload) == nil && payload["chat"] != nil && payload["revision"] == nil {
+				var rev int64
+				must(t, db.QueryRow("SELECT COALESCE(MAX(revision),0) FROM managed_groups WHERE chat=?", payload["chat"]).Scan(&rev))
+				payload["revision"] = rev
+				payload["confirmSensitive"] = true
+				body = encode(payload)
+			}
+		}
 		r := httptest.NewRequest(method, "/api/"+path, strings.NewReader(body))
 		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("X-CSRF-Token", csrf)
@@ -564,6 +574,10 @@ func TestMySQL(t *testing.T) {
 	request("POST", "settings", encode(Params{"settings": Options{0, 0, 0}}), auth.CSRF, 409)
 	request("POST", "inspect", `{"chat":-1}`, auth.CSRF, 200)
 	request("POST", "save", encode(Params{"chat": -1, "rules": rules}), auth.CSRF, 200)
+	request("POST", "save", encode(Params{"chat": -1, "revision": 1, "rules": rules}), auth.CSRF, 409)
+	sensitive := rules
+	sensitive.Guard.Emergency = true
+	request("POST", "save", encode(Params{"chat": -1, "revision": count("SELECT revision FROM managed_groups WHERE chat=-1"), "rules": sensitive}), auth.CSRF, 409)
 	drain()
 	exec("UPDATE bot_chats SET kind='unknown' WHERE chat=-1")
 	request("POST", "save", encode(Params{"chat": -1, "rules": rules}), auth.CSRF, 200)
@@ -741,6 +755,15 @@ func TestMySQL(t *testing.T) {
 		cfg.Guard = Guard{Tools: true, WarnDays: 1, AlertAt: 2}
 		exec("INSERT INTO managed_groups(chat,rules) VALUES(-88662,?)", encode(cfg))
 		m := Message{ID: 3, Chat: Chat{ID: -88662, Type: "supergroup"}, From: User{ID: 11}, Date: now(), Reply: &Message{From: User{ID: 33}, ID: 1, Date: now()}, Text: "/warn"}
+		msg := Message{ID: 1, Chat: m.Chat, From: User{ID: 33}, Date: now(), Text: "example"}
+		ingest(Update{ID: 88898, Message: &msg})
+		purge := m
+		purge.ID = 2
+		purge.Text = "/purge"
+		ingest(Update{ID: 88899, Message: &purge})
+		if count("SELECT COUNT(*) FROM moderation_actions WHERE chat=-88662 AND action='deleteMessages' AND result='done'") != 1 {
+			t.Fatal("purge without flood tracking")
+		}
 		ingest(Update{ID: 88901, Message: &m}, Update{ID: 88901, Message: &m})
 		if count("SELECT COUNT(*) FROM warnings WHERE uid=33 AND revoked=0") != 1 {
 			t.Fatal("warn dedup")
@@ -881,6 +904,7 @@ func TestMySQL(t *testing.T) {
 			t.Fatal(p)
 		}
 	})
+	testScanAndMonitor(t, s, db)
 	request("POST", "logout", "{}", auth.CSRF, 200)
 	request("GET", "overview", "", "", 401)
 	if os.Getenv("CHECK_UI") == "1" {

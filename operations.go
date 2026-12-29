@@ -181,6 +181,9 @@ func alert(t *sql.Tx, chat int64, reason string) error {
 	if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM alerts WHERE chat=? AND reason=? AND created>?)", chat, reason, now()-900).Scan(&recent); err != nil || recent {
 		return err
 	}
+	return notifyAlert(t, chat, reason)
+}
+func notifyAlert(t *sql.Tx, chat int64, reason string) error {
 	if _, err := t.Exec("INSERT INTO alerts(chat,reason,created) VALUES(?,?,?)", chat, reason, now()); err != nil {
 		return err
 	}
@@ -203,15 +206,16 @@ func (s *Service) monitor(ctx context.Context) {
 	if h.lag > 60 || h.waiting > 100 {
 		reasons = append(reasons, "任务队列积压")
 	}
-	if h.reviews > 0 {
-		reasons = append(reasons, "存在待核对任务")
-	}
-	if len(reasons) == 0 {
-		return
-	}
+
 	if err = transact(ctx, s.db, func(t *sql.Tx) error {
 		if e := s.fence(ctx, t); e != nil {
 			return e
+		}
+		if e := reviewAlert(t); e != nil {
+			return e
+		}
+		if len(reasons) == 0 {
+			return nil
 		}
 		return alert(t, 0, strings.Join(reasons, "，"))
 	}); err != nil {

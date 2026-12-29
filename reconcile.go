@@ -14,6 +14,13 @@ func reconcileFailure(t *sql.Tx, j Job) error {
 	if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM moderation_actions WHERE job=? AND result='unknown')", j.ID).Scan(&unknown); err != nil {
 		return err
 	}
+	if j.Kind == "mod" && j.Op == "purge" {
+		msg := "清理失败，请检查权限和消息时限。"
+		if unknown {
+			msg = "批量删除结果不确定，请先在群内核对。"
+		}
+		return queue(t, Event{Kind: "plain", Chat: j.Chat, Arg: msg, Topic: j.Topic}, now())
+	}
 	switch j.Kind {
 	case "decision", "answer":
 		status := "manual"

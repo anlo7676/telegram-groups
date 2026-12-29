@@ -77,6 +77,9 @@ const titles: Record<string, string> = {
   amount: "次数",
   detail: "详情",
   deadline: "答题截止",
+  failures: "巡检连续失败",
+  last_attempt: "最近巡检",
+  next_check: "下次重试",
   requested_action: "请求操作",
   job_id: "关联任务",
   failure_reason: "处理说明",
@@ -338,6 +341,34 @@ const rangePages = [
 function applyRange() {
   run(() => load(tab.value, 1));
 }
+function ruleChanges(current: Row | undefined, next: Row) {
+  const changes: string[] = [];
+  const describe = (key: string, a: unknown, b: unknown) => {
+    if ((a ?? "") !== (b ?? ""))
+      changes.push(
+        key + " " + String(a ?? "未设置") + " → " + String(b ?? "未设置"),
+      );
+  };
+  describe("自助解禁", !!current?.self_unmute, !!next.self_unmute);
+  for (const [key, label] of Object.entries({
+    GlobalBan: "全局黑名单",
+    Emergency: "紧急防护",
+    Action: "自动审核",
+    FloodAction: "刷屏处罚",
+    Steps: "处罚阶梯",
+    StrictLift: "严格解禁",
+    AI: "AI 审核",
+    RaidAt: "紧急阈值",
+  }))
+    describe(label, current?.guard?.[key], next.guard?.[key]);
+  for (const [key, label] of Object.entries({
+    Admission: "审批",
+    Reports: "举报",
+    LogChat: "通知目标",
+  }))
+    describe(label, current?.community?.[key], next.community?.[key]);
+  return changes.join("，");
+}
 function distribute(row: Row) {
   run(async () => {
     const { value } = await ElMessageBox.prompt(
@@ -351,15 +382,35 @@ function distribute(row: Row) {
       ids.some((id) => !Number.isSafeInteger(id) || id >= 0 || id === row.chat)
     )
       throw Error("目标群 ID 有误");
+    const revisions = new Map<number, number>();
+    const changes: string[] = [];
     for (const chat of ids) {
       const current = await api("inspect", { chat });
+      revisions.set(chat, current.revision);
+      changes.push(
+        chat +
+          "：" +
+          (ruleChanges(current.rules, row.rules) || "其他规则将一并覆盖"),
+      );
       if (!row.rules.verify && (current.pending > 0 || current.rules?.verify))
         throw Error(`群 ${chat} 会关闭验证，请单独配置`);
     }
     await ElMessageBox.confirm(
-      `将覆盖 ${ids.join("、")} 的规则，包括自动处罚、通知和审批设置。确认继续？`,
+      changes.join("；") + "。完整覆盖以上群的规则，确认继续？",
       "批量复制",
     );
+    if (
+      changes.some((line) =>
+        /自助解禁|全局黑名单|紧急防护|自动审核|刷屏处罚|审批|通知目标/.test(
+          line,
+        ),
+      )
+    )
+      await ElMessageBox.confirm(
+        "以上配置包含敏感策略，可能自动处罚、解除个人权限限制或向其他群发送通知。请核对全部目标群。",
+        "再次确认敏感变更",
+        { type: "warning" },
+      );
     const ok: number[] = [],
       failed: number[] = [];
     for (const chat of ids) {
@@ -367,6 +418,9 @@ function distribute(row: Row) {
         const res = await api("save", {
           chat,
           rules: row.rules,
+          revision: revisions.get(chat),
+          bulk: true,
+          confirmSensitive: true,
           confirmPending: 0,
         });
         (res.confirmOffline ? failed : ok).push(chat);
@@ -401,7 +455,7 @@ const shown = computed(() =>
 );
 const fields = computed(() =>
   Object.keys(rows.value[0] || {}).filter(
-    (k) => !["rules", "version"].includes(k),
+    (k) => !["rules", "version", "revision"].includes(k),
   ),
 );
 const ElDrawer = defineAsyncComponent(
@@ -473,6 +527,8 @@ const fmt = (key: string, value: any) =>
       : [
             "expires",
             "completed_at",
+            "last_attempt",
+            "next_check",
             "checked",
             "joined_at",
             "verified_at",
@@ -761,6 +817,8 @@ function save() {
       );
     const payload = {
       chat: target.value.chat,
+      revision: target.value.revision,
+      confirmSensitive: true,
       rules: { ...rule.value, keywords },
       confirmPending: Number(target.value.pending || 0),
     };
