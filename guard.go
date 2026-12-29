@@ -1,0 +1,251 @@
+package groups
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+type Guard struct {
+	AutoCheck, Links, Telegram, Forward, Mentions, Emoji, ByTopic    bool
+	Pattern, Words, Action                                           string
+	Flood, Repeat, Cross, Media, Stickers, LinkLimit, Tags, Cooldown int
+}
+type groupFilter struct {
+	keywordMatcher
+	guard Guard
+	after int64
+}
+
+func (g Guard) enabled() bool { return g.Action != "" }
+func (g Guard) valid() bool {
+	switch g.Action {
+	case "", "log", "delete", "review", "warn":
+	default:
+		return false
+	}
+	for _, v := range []int{g.Flood, g.Repeat, g.Cross, g.Media, g.Stickers, g.LinkLimit, g.Tags} {
+		if v < 0 || v > 500 {
+			return false
+		}
+	}
+	if len(g.Words) > 2048 || len(g.Pattern) > 512 || g.Cooldown < 0 || g.Cooldown > 86400 {
+		return false
+	}
+	if g.Pattern != "" {
+		_, err := compilePattern(KeywordRule{Word: g.Pattern})
+		return err == nil
+	}
+	return true
+}
+func groupMessage(m *Message) bool {
+	return m != nil && m.Chat.ID < 0 && (m.Chat.Type == "group" || m.Chat.Type == "supergroup") && m.ID > 0 && m.From.ID > 0 && !m.From.Bot && m.Sender == nil
+}
+
+var urlPattern = regexp.MustCompile(`(?i)https?://|www\.|(?:t|telegram)\.me/`)
+var tgPattern = regexp.MustCompile(`(?i)(?:t|telegram)\.me/|tg://`)
+
+func (m *Message) media() string {
+	switch {
+	case m.Sticker != nil:
+		return "sticker"
+	case m.Photo != nil:
+		return "photo"
+	case m.Video != nil:
+		return "video"
+	case m.Document != nil:
+		return "document"
+	case m.Audio != nil || m.Voice != nil:
+		return "audio"
+	case m.Animation != nil:
+		return "animation"
+	}
+	return ""
+}
+func (g Guard) content(m *Message) (string, bool) {
+	text := strings.TrimSpace(m.Text + " " + m.Caption)
+	link, tg := urlPattern.MatchString(text), tgPattern.MatchString(text)
+	tags := 0
+	for _, e := range append(m.Entities, m.CaptionEntities...) {
+		switch e.Type {
+		case "url", "text_link":
+			link = true
+			tg = tg || tgPattern.MatchString(e.URL)
+		case "mention", "text_mention":
+			tags++
+		case "custom_emoji":
+			if g.Emoji {
+				return "自定义表情", link
+			}
+		}
+	}
+	switch {
+	case g.Forward && m.Forward != nil:
+		return "转发", link
+	case g.Telegram && tg:
+		return "Telegram 链接", true
+	case g.Links && link:
+		return "链接", true
+	case g.Mentions && tags > 0 || g.Tags > 0 && tags > g.Tags:
+		return "提及成员", link
+	}
+	for _, w := range strings.Split(g.Words, "\n") {
+		if w = strings.TrimSpace(w); w != "" && strings.Contains(strings.ToLower(text), strings.ToLower(w)) {
+			return "敏感词", link
+		}
+	}
+	if g.Pattern != "" {
+		if re, err := regexp.Compile(g.Pattern); err == nil && re.MatchString(text) {
+			return "正则审核", link
+		}
+	}
+	return "", link
+}
+func (g Guard) inspect(t *sql.Tx, m *Message, edited bool) (string, error) {
+	reason, link := g.content(m)
+	if edited || g.Flood+g.Repeat+g.Media+g.Stickers+g.LinkLimit+g.Cross == 0 {
+		return reason, nil
+	}
+	topic := int64(0)
+	if g.ByTopic {
+		topic = m.Topic
+	}
+	text := strings.ToLower(strings.Join(strings.Fields(m.Text+" "+m.Caption), " "))
+	fp := digest(text)
+	res, err := t.Exec("INSERT IGNORE INTO traffic VALUES(?,?,?,?,?,?,?,?)", m.Chat.ID, m.ID, m.From.ID, topic, m.Date, fp, m.media(), link)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n == 0 || reason != "" {
+		return reason, nil
+	}
+	var total, repeats, media, stickers, links int
+	err = t.QueryRow(`SELECT COUNT(IF(stamp>?,1,NULL)),COUNT(IF(stamp>? AND fingerprint=?,1,NULL)),COUNT(IF(stamp>? AND media IN ('photo','video','document','audio','animation'),1,NULL)),COUNT(IF(stamp>? AND media='sticker',1,NULL)),COUNT(IF(link,1,NULL)) FROM traffic WHERE chat=? AND uid=? AND topic=? AND stamp>?`, m.Date-10, m.Date-30, fp, m.Date-10, m.Date-10, m.Chat.ID, m.From.ID, topic, m.Date-60).Scan(&total, &repeats, &media, &stickers, &links)
+	if err != nil {
+		return "", err
+	}
+	switch {
+	case g.Flood > 0 && total > g.Flood:
+		return "发言过快", nil
+	case text != "" && g.Repeat > 0 && repeats > g.Repeat:
+		return "重复消息", nil
+	case g.Media > 0 && media > g.Media && m.media() != "" && m.Sticker == nil:
+		return "媒体刷屏", nil
+	case g.Stickers > 0 && stickers > g.Stickers && m.Sticker != nil:
+		return "贴纸刷屏", nil
+	case link && g.LinkLimit > 0 && links > g.LinkLimit:
+		return "链接刷屏", nil
+	}
+	if text != "" && g.Cross > 0 {
+		var n int
+		if err = t.QueryRow("SELECT COUNT(DISTINCT uid) FROM traffic WHERE chat=? AND fingerprint=? AND stamp>? AND topic=?", m.Chat.ID, fp, m.Date-30, topic).Scan(&n); err != nil {
+			return "", err
+		}
+		if n > g.Cross {
+			return "多人重复", nil
+		}
+	}
+	return "", nil
+}
+func allowReply(t *sql.Tx, e Event, seconds int) (bool, error) {
+	res, err := t.Exec("INSERT INTO reply_limits VALUES(?,?,?,?) ON DUPLICATE KEY UPDATE stamp=IF(stamp<=?, ?,stamp)", e.Chat, e.Actor, e.Arg, now(), now()-int64(seconds), now())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+func (x *task) guardAction() error {
+	g := x.rules.Guard
+	if !g.enabled() || x.Phase != digest(encode(g)) || x.Date < now()-120 {
+		return nil
+	}
+	m, err := x.api.member(x.ctx, x.Chat, x.UID)
+	if err != nil {
+		return err
+	}
+	if m.admin() || m.User.Bot || !m.inside() {
+		return nil
+	}
+	res, err := x.db.ExecContext(x.ctx, "INSERT IGNORE INTO guard_hits VALUES(?,?,?,?,?,?,?)", x.ID, x.Chat, x.Msg, x.UID, x.Arg, g.Action, now())
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		var first int64
+		if err = x.db.QueryRowContext(x.ctx, "SELECT job FROM guard_hits WHERE chat=? AND msg=?", x.Chat, x.Msg).Scan(&first); err != nil || first != x.ID {
+			return err
+		}
+	}
+	switch g.Action {
+	case "review":
+		return errConflict
+	case "delete":
+		return x.send("deleteMessage", Params{"chat_id": x.Chat, "message_id": x.Msg}, nil)
+	case "warn":
+		return x.deliverText(fmt.Sprintf("成员 %d，请遵守群规（%s）。", x.UID, x.Arg))
+	}
+	return nil
+}
+func (x *task) recordCheck(live Member) error {
+	why := "已核对"
+	if live.Status == "restricted" {
+		why = "仍受限制，保留原权限"
+		if x.m.Owned == 0 && x.m.Receipt == 0 {
+			why = "长期限制，缺少操作回执"
+		}
+	}
+	_, err := x.db.ExecContext(x.ctx, "INSERT INTO member_checks VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE username=VALUES(username),live=VALUES(live),reason=VALUES(reason),checked=VALUES(checked)", x.Chat, x.UID, live.User.Username, live.Status, why, now())
+	if err == nil && live.User.Name != "" {
+		x.m.Name = live.User.Name
+		_, err = x.db.ExecContext(x.ctx, "UPDATE members SET name=? WHERE chat=? AND uid=? AND revision=?", x.m.Name, x.Chat, x.UID, x.m.Revision)
+	}
+	return err
+}
+func scanMembers(t *sql.Tx, chat, uid int64, auto bool) error {
+	cutoff := now() + 1
+	if auto {
+		cutoff = now() - 3600
+	}
+	_, err := t.Exec(`INSERT INTO scheduled_jobs(chat,uid,kind,payload,due,updated)
+ SELECT m.chat,m.uid,'scan',JSON_OBJECT('Kind','scan','Chat',m.chat,'UID',m.uid,'Phase','review','Generation',m.revision),UNIX_TIMESTAMP(),UNIX_TIMESTAMP()
+ FROM members m LEFT JOIN member_checks c ON c.chat=m.chat AND c.uid=m.uid
+ WHERE m.chat=? AND (?=0 OR m.uid=?) AND m.phase='review' AND COALESCE(c.checked,0)<? AND NOT EXISTS(SELECT 1 FROM scheduled_jobs j WHERE j.chat=m.chat AND j.uid=m.uid AND j.kind IN ('review','scan') AND j.status IN('wait','running','sending')) ORDER BY COALESCE(c.checked,0) LIMIT 100`, chat, uid, uid, cutoff)
+	return err
+}
+func (s *Service) maintenance(ctx context.Context) {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			rows, err := s.db.QueryContext(ctx, "SELECT chat,rules FROM managed_groups WHERE active_after>=0")
+			if err != nil {
+				continue
+			}
+			for rows.Next() {
+				var chat int64
+				var raw []byte
+				var r Rules
+				if rows.Scan(&chat, &raw) != nil || json.Unmarshal(raw, &r) != nil {
+					continue
+				}
+				if r.Guard.AutoCheck {
+					_ = transact(ctx, s.db, func(t *sql.Tx) error {
+						if err := s.fence(ctx, t); err != nil {
+							return err
+						}
+						return scanMembers(t, chat, 0, true)
+					})
+				}
+			}
+			rows.Close()
+		}
+	}
+}

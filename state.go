@@ -15,6 +15,7 @@ import (
 var errConflict = errors.New("权限或执行结果不确定，需人工复核")
 
 type Rules struct {
+	Guard          Guard         `json:"guard"`
 	KeywordEnabled bool          `json:"keyword_enabled,omitempty"`
 	Keywords       []KeywordRule `json:"keywords,omitempty"`
 	Delete         bool          `json:"delete"`
@@ -33,7 +34,7 @@ func defaults() Rules {
 	return Rules{Default: 10, Max: 10080, Minutes: 5, Attempts: 3, Failure: "hold", Cooldown: 1}
 }
 func (r Rules) valid() bool {
-	return r.Default > 0 && r.Default <= r.Max && r.Max <= 10080 && r.Minutes > 0 && r.Minutes <= 1440 && r.Attempts > 0 && r.Attempts <= 20 && (r.Failure == "hold" || r.Failure == "kick") && r.Cooldown >= 0 && r.Cooldown <= 1440
+	return r.Guard.valid() && r.Default > 0 && r.Default <= r.Max && r.Max <= 10080 && r.Minutes > 0 && r.Minutes <= 1440 && r.Attempts > 0 && r.Attempts <= 20 && (r.Failure == "hold" || r.Failure == "kick") && r.Cooldown >= 0 && r.Cooldown <= 1440
 }
 
 type State struct {
@@ -94,6 +95,7 @@ func (m State) save(t *sql.Tx) error {
 		return err
 	}
 	// A verification snapshot does not need the group's auto-replies.
+	m.Policy.Guard = Guard{}
 	m.Policy.Keywords = nil
 	m.Policy.KeywordEnabled = false
 	_, err = t.Exec(`INSERT INTO verification_sessions (sid,chat,uid,policy,deadline,cooldown,attempts,question,prompt,notice)
@@ -301,7 +303,7 @@ func (x *task) process() error {
 		case "join":
 			x.Kind = "seen_join"
 			return nil
-		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword":
+		case "mute", "unmute", "del", "help", "usage", "ask_unmute", "self_unmute", "keyword", "guard":
 			return nil
 		case "menu":
 			if group.ActiveAfter < 0 {
@@ -310,6 +312,8 @@ func (x *task) process() error {
 		}
 	}
 	switch x.Kind {
+	case "guard":
+		return x.guardAction()
 	case "keyword":
 		if !x.rules.KeywordEnabled || x.Date < now()-keywordMaxAge {
 			return nil
@@ -454,7 +458,13 @@ func (x *task) process() error {
 		x.cleanup()
 		x.m.Phase = "none"
 		return x.apply()
-	case "review":
+	case "scan", "review":
+		if x.Kind == "scan" && group.ActiveAfter < 0 {
+			return nil
+		}
+		if x.Kind == "scan" && (x.m.Revision != x.Generation || x.m.Phase != "review") {
+			return nil
+		}
 		if err := x.requireCurrentMember(); err != nil {
 			return err
 		}
@@ -468,7 +478,28 @@ func (x *task) process() error {
 		if err != nil {
 			return err
 		}
+		if err := x.recordCheck(live); err != nil {
+			return err
+		}
 		if live.Status != "member" {
+			if live.admin() || live.Status == "left" || live.Status == "kicked" {
+				if err := x.requireCurrentMember(); err != nil {
+					return err
+				}
+				x.m.Phase = live.Status
+				if live.admin() {
+					x.m.Phase = "passed"
+				}
+				x.m.ReviewFrom = ""
+				x.m.Manual = 0
+				x.m.Owned = -1
+				x.m.SID = ""
+				x.dirty = true
+				return nil
+			}
+			if x.Kind == "scan" {
+				return nil
+			}
 			return errConflict
 		}
 		if err := x.requireCurrentMember(); err != nil {
@@ -522,7 +553,7 @@ func (x *task) move(t *sql.Tx) error {
 	if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
 		return err
 	}
-	for _, table := range []string{"managed_groups", "members", "verification_sessions"} {
+	for _, table := range []string{"member_checks", "managed_groups", "members", "verification_sessions"} {
 		if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
 			return err
 		}

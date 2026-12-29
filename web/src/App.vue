@@ -5,7 +5,7 @@ type Row = Record<string, any>;
 const pages: Record<string, string> = {
   overview: "数据概览",
   groups: "群组管理",
-  members: "成员管理",
+  members: "成员管理", hits:"违规记录",
   jobs: "任务队列",
   actions: "群管操作",
   deliveries: "消息投递",
@@ -15,7 +15,7 @@ const pages: Record<string, string> = {
 };
 const titles: Record<string, string> = {
   chat: "群 ID",
-  uid: "成员 ID",
+  uid: "成员 ID", live:"实时权限",reason:"原因",checked:"核对时间",decision:"策略",
   name: "成员",
   title: "群名称",
   kind: "类型",
@@ -85,7 +85,7 @@ const labels: Row = {
   answer: "答题",
   cleanup: "消息清理",
   welcome: "欢迎消息",
-  keyword: "关键词回复",
+  keyword: "关键词回复",guard:"消息审核",scan:"成员巡检",
   mute: "禁言",
   unmute: "解除禁言",
   self_unmute: "自助解禁",
@@ -106,7 +106,9 @@ const target = ref<Row>({}),
   rule = ref<Row>({}),
   search = ref("");
 const rows = computed<Row[]>(() => session.value.items || []);
-const shown = computed(() =>
+const query=ref("");
+const serverSearch=computed(()=>["members","groups","jobs","actions","audit","deliveries","hits"].includes(tab.value));
+const shown = computed(() => serverSearch.value?rows.value:
   rows.value.filter((r) =>
     JSON.stringify(r).toLowerCase().includes(search.value.toLowerCase()),
   ),
@@ -118,7 +120,7 @@ const metrics = computed(() => Object.entries(rows.value[0] || {}));
 const fmt = (key: string, value: any) =>
   key === "intended_until" ? (value == null ? "—" : Number(value) === -1 ? "解除限制" : Number(value) === 0 ? "长期限制" : new Date(Number(value)*1000).toLocaleString()) :
   key === "delivery" && value === "pending" ? "待投递" :
-  ["due", "stamp", "manual_until", "created"].includes(key)
+  ["checked","due", "stamp", "manual_until", "created"].includes(key)
     ? value
       ? new Date(Number(value) * 1000).toLocaleString()
       : "—"
@@ -165,12 +167,14 @@ async function load(name = tab.value, n = page.value) {
     }
     before = "&before=" + encodeURIComponent(cursors[n]);
   }
-  const data = await api(name + "?page=" + n + before);
+  const q=name===tab.value?query.value:"";
+ const data = await api(name + "?page=" + n + before + "&q="+encodeURIComponent(q));
+ query.value=q;
   if (n === 1) cursors.length = 0;
   session.value = data;
   tab.value = name;
   page.value = n;
-  search.value = "";
+  search.value = q;
 }
 async function refreshAfterWrite() {
   try { await load(); }
@@ -206,12 +210,15 @@ function addGroup() {
     edit({ ...info, chat });
   });
 }
+function searchAll(){if(serverSearch.value)run(async()=>{query.value=search.value;await load(tab.value,1)})}
+function scan(chat:number){run(async()=>{await api("scan",{chat});ElMessage.success("已提交核对，按最早核对时间处理最多 100 人")})}
 function edit(row: Row) {
   sample.value = "";
   target.value = row;
   const source = row.rules || session.value.defaults;
   rule.value = {
     ...source,
+ guard:{...source.guard},
     keyword_enabled: !!source.keyword_enabled,
     keywords: (source.keywords || []).map((k: Row) => ({ ...k })),
   };
@@ -467,7 +474,8 @@ onMounted(async () => {
           <el-button v-if="tab === 'groups'" type="primary" :disabled="session.observe" @click="addGroup">按 ID 配置</el-button>
           <el-input
             v-model="search"
-            placeholder="筛选本页 ID、名称或状态"
+            :placeholder="serverSearch?'搜索全部记录，回车查询':'筛选本页 ID、名称或状态'"
+ @keyup.enter="searchAll" @clear="searchAll"
             clearable
             style="max-width: 280px"
           /><small>第 {{ page }} 页</small>
@@ -525,7 +533,7 @@ onMounted(async () => {
             <template #default="{ row }"
               ><template v-if="tab === 'groups'"
                 ><el-button link type="primary" @click="inspect(row)"
-                  >权限检查</el-button
+                  >权限检查</el-button><el-button v-if="row.rules" link :disabled="session.observe" @click="scan(row.chat)">批量核对</el-button
                 ><el-button
                   link
                   type="primary"
@@ -567,7 +575,20 @@ onMounted(async () => {
       width="min(92vw,490px)"
     >
       <el-form label-width="150px" label-position="left">
-        <el-form-item label="关键词回复">
+        <details v-if="rule.guard" class="policy">
+ <summary>安全防护和自动核对</summary>
+ <el-checkbox v-model="rule.guard.AutoCheck">每小时核对待复核成员</el-checkbox>
+ <el-form-item label="关键词冷却（秒）"><el-input-number v-model="rule.guard.Cooldown" :min="0" :max="86400"/></el-form-item>
+ <el-form-item label="消息审核"><el-select v-model="rule.guard.Action" placeholder="关闭">
+ <el-option v-for="(name,k) in { '':'关闭',log:'仅记录',review:'人工审核',delete:'删除',warn:'警告'}" :key="k" :value="k" :label="name"/></el-select></el-form-item>
+ <template v-if="rule.guard.Action">
+ <el-checkbox v-for="(name,k) in {Links:'网址',Telegram:'TG 链接',Forward:'转发',Mentions:'提及成员',Emoji:'自定义表情',ByTopic:'话题独立计数'}" :key="k" v-model="rule.guard[k]">{{ name }}</el-checkbox>
+ <el-input type="textarea" v-model="rule.guard.Words" placeholder="敏感词，每行一个"/>
+ <el-input v-model="rule.guard.Pattern" placeholder="审核正则（可选）"/>
+ <small>以下为允许的最大条数或人数，0 表示关闭。</small>
+ <el-form-item v-for="(name,k) in {Flood:'10 秒发言',Repeat:'30 秒重复',Cross:'30 秒同文人数',Media:'10 秒媒体',Stickers:'10 秒贴纸',LinkLimit:'60 秒链接',Tags:'单条提及人数'}" :key="k" :label="name"><el-input-number v-model="rule.guard[k]" :min="0" :max="500"/></el-form-item>
+ </template></details>
+ <el-form-item label="关键词回复">
           <el-switch v-model="rule.keyword_enabled" aria-label="关键词回复"
             @change="rule.keyword_enabled && !rule.keywords.length && addKeyword()" />
           <small v-if="!rule.keyword_enabled && rule.keywords?.length">已暂停，保留 {{ rule.keywords.length }} 条规则</small>
@@ -651,6 +672,7 @@ onMounted(async () => {
   </div>
 </template>
 <style>
+.policy{padding:12px;background:#f3f6fa;margin:10px 0 18px;border-radius:8px}.policy summary{cursor:pointer;color:#176b91;font-weight:600}.policy>*{margin-bottom:10px}
 .keywords {
   margin: -8px 0 20px;
   color: #52667a;

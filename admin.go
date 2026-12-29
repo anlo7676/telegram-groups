@@ -321,7 +321,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "暂时无法核对机器人权限，未修改群规则，请稍后重试", 503)
 				return
 			}
-			if offline && (p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
+			if offline && (p.Rules.Guard.enabled() || p.Rules.Verify || p.Rules.Mute || p.Rules.Delete || p.Rules.KeywordEnabled) ||
 				p.Rules.Delete && !me.can(true, c.Type == "group") ||
 				(p.Rules.Verify || p.Rules.Mute) && (c.Type != "supergroup" || !me.can(false, false)) {
 				http.Error(w, "群类型不支持或机器人权限不足", 400)
@@ -393,6 +393,13 @@ func (s *Service) routes(site fs.FS) http.Handler {
 					}
 				}
 				if err := s.queueMenu(t, p.Chat); err != nil {
+					return err
+				}
+			case "scan":
+				if p.Chat >= 0 {
+					return errConflict
+				}
+				if err := scanMembers(t, p.Chat, p.UID, false); err != nil {
 					return err
 				}
 			case "review":
@@ -554,7 +561,8 @@ var views = map[string]string{
  (SELECT COUNT(*) FROM members WHERE phase='passed') passed`,
 	"legacy":     `SELECT source_id,summary->>'$.chat' AS chat,summary->>'$.uid' AS uid,summary->>'$.action' AS action,summary->>'$.result' AS result,summary->>'$.delivery' AS delivery,summary->>'$.stamp' AS created FROM migration_map WHERE summary->>'$.type'='action' ORDER BY imported DESC,source_id`,
 	"groups":     `SELECT b.chat,b.title,b.kind,b.state,g.rules,(SELECT COUNT(*) FROM members m WHERE m.chat=b.chat AND m.phase IN ('held','pending','unlocking','kicking')) AS pending FROM bot_chats b LEFT JOIN managed_groups g ON g.chat=b.chat ORDER BY b.stamp DESC,b.chat`,
-	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version FROM members FORCE INDEX (member_list) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC",
+	"hits":       "SELECT chat,uid,msg,reason,decision,created FROM guard_hits ORDER BY created DESC,chat,msg",
+	"members":    "SELECT chat,uid,name,phase,review_from,manual_until,stamp,CAST(revision AS CHAR) AS version,c.username,c.live,c.reason,c.checked FROM members FORCE INDEX (member_list) LEFT JOIN member_checks c USING(chat,uid) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC",
 	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
 	"actions":    "SELECT job,chat,uid,actor,action,result,created FROM moderation_actions ORDER BY job DESC",
 	"deliveries": "SELECT job,chat,msg,status,created FROM message_deliveries ORDER BY job DESC",
@@ -587,6 +595,20 @@ func (s *Service) list(r *http.Request) ([]Params, error) {
 			return nil, errConflict
 		}
 		page = 1
+	}
+	if term := strings.TrimSpace(r.URL.Query().Get("q")); term != "" {
+		fields := map[string]string{"members": "chat,uid,name,phase,review_from,c.username,c.live,c.reason", "jobs": "id,chat,uid,kind,status,note", "groups": "b.chat,b.title,b.state", "hits": "chat,uid,reason,decision", "actions": "chat,uid,actor,action,result", "audit": "chat,uid,username,action", "deliveries": "job,chat,msg,status"}[strings.TrimPrefix(r.URL.Path, "/api/")]
+		if fields == "" || len(term) > 240 {
+			return nil, errConflict
+		}
+		base, order, _ := strings.Cut(query, " ORDER BY ")
+		if cursor != "" {
+			base = strings.Replace(base, " WHERE ", " WHERE (", 1) + ") AND "
+		} else {
+			base += " WHERE "
+		}
+		query = base + "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ', " + fields + ")))>0 ORDER BY " + order
+		args = append(args, term)
 	}
 	args = append(args, max(0, min(page-1, 100000))*50)
 	rows, err := s.db.QueryContext(r.Context(), query+" LIMIT 50 OFFSET ?", args...)

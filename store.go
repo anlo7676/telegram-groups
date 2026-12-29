@@ -62,29 +62,49 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			return err
 		}
 		var next int64
-		keywords := make(map[int64]keywordMatcher)
+		keywords := make(map[int64]groupFilter)
 		for _, u := range list {
 			next = max(next, u.ID+1)
 			chat, state, e := normalize(u, s.bot)
 			var dynamicReply string
-			if !s.observe && e.Kind == "" && keywordCandidate(u.Message) {
+			msg := u.Message
+			if u.Edited != nil {
+				msg = u.Edited
+				chat = msg.Chat
+				e = Event{Seq: u.ID, Chat: chat.ID, Date: msg.EditDate, Topic: msg.Topic, Actor: msg.From.ID}
+			}
+			var g Guard
+			if !s.observe && groupMessage(msg) && e.Date >= now()-keywordMaxAge {
 				m, ok := keywords[chat.ID]
 				if !ok {
 					var raw []byte
-					err := t.QueryRowContext(ctx, "SELECT rules FROM managed_groups WHERE chat=? AND active_after>=0", chat.ID).Scan(&raw)
+					err := t.QueryRowContext(ctx, "SELECT rules,active_after FROM managed_groups WHERE chat=? AND active_after>=0", chat.ID).Scan(&raw, &m.after)
 					if err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err
 					}
 					var r Rules
-					if err == nil && json.Unmarshal(raw, &r) == nil && r.KeywordEnabled {
-						m, err = r.compileKeywords()
+					if err == nil && json.Unmarshal(raw, &r) == nil {
+						m.guard = r.Guard
+						m.keywordMatcher, err = r.compileKeywords()
 						if err != nil {
 							slog.Warn("invalid keyword rules", "chat", chat.ID)
 						}
 					}
 					keywords[chat.ID] = m
 				}
-				if i, reply := m.match(u.Message.Text); i >= 0 {
+				if m.after == 0 || e.Date > m.after {
+					g = m.guard
+				}
+				if g.enabled() {
+					reason, err := g.inspect(t, msg, u.Edited != nil)
+					if err != nil {
+						return err
+					}
+					if reason != "" && e.Kind == "" {
+						e = Event{Kind: "guard", Chat: chat.ID, Msg: msg.ID, UID: msg.From.ID, Date: e.Date, Seq: u.ID, Topic: msg.Topic, Arg: reason, Phase: digest(encode(g))}
+					}
+				}
+				if i, reply := m.match(msg.Text); i >= 0 && e.Kind == "" && u.Edited == nil && keywordCandidate(msg) {
 					k := m.rules[i]
 					e.Kind, e.Msg, e.Arg = "keyword", u.Message.ID, digest(encode(k))
 					if k.Mode == "regex" && reply != k.Reply {
@@ -127,6 +147,15 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			if e.Kind == "" {
 				continue
 			}
+			if e.Kind == "keyword" && g.Cooldown > 0 {
+				ok, err := allowReply(t, e, g.Cooldown)
+				if err != nil {
+					return err
+				}
+				if !ok {
+					continue
+				}
+			}
 			if dynamicReply != "" {
 				e.ReplyKey = s.cacheReply(dynamicReply)
 			}
@@ -164,7 +193,7 @@ func (s *Service) poll(ctx context.Context) {
 		cursor, err := repository.New(s.db).GetCursor(ctx, s.bot.ID)
 		var list []Update
 		if err == nil {
-			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "chat_member", "my_chat_member"}}, &list)
+			err = s.api.call(ctx, "getUpdates", Params{"offset": cursor, "timeout": 30, "allowed_updates": []string{"message", "edited_message", "chat_member", "my_chat_member"}}, &list)
 		}
 		if err == nil {
 			err = s.ingest(ctx, list)
@@ -423,7 +452,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {

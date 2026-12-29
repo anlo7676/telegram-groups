@@ -134,7 +134,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -730,6 +730,40 @@ func TestMySQL(t *testing.T) {
 		count("SELECT COUNT(*) FROM members WHERE chat=-704 AND uid=705 AND phase='passed' AND sid=''") != 1 {
 		t.Error("review after reactivation did not respect earlier verification")
 	}
+	t.Run("guard checks", func(t *testing.T) {
+		cfg := defaults()
+		cfg.Guard = Guard{Flood: 1, Action: "log", Links: true, Cooldown: 20}
+		exec("INSERT INTO managed_groups(chat,rules) VALUES(-88661,?)", encode(cfg))
+		m := Message{ID: 1, Chat: Chat{ID: -88661, Type: "supergroup"}, From: User{ID: 33}, Date: now(), Text: "one"}
+		ingest(Update{ID: 88661, Message: &m})
+		m.ID++
+		ingest(Update{ID: 88662, Message: &m})
+		m.ID++
+		m.EditDate = now()
+		m.Caption = "https://example.com"
+		ingest(Update{ID: 88663, Edited: &m}, Update{ID: 88664, Edited: &m})
+		m.From.ID = 11
+		m.ID++
+		ingest(Update{ID: 88665, Edited: &m})
+		if count("SELECT COUNT(*) FROM guard_hits WHERE chat=-88661") != 2 {
+			t.Fatal("guard dedup/exemption")
+		}
+		exec("INSERT INTO members(chat,uid,phase,review_from) VALUES(-88661,33,'review','passed')")
+		request("POST", "scan", encode(Params{"chat": -88661}), auth.CSRF, 200)
+		drain()
+		if !strings.Contains(request("GET", "members?q=88661", "", "", 200), "passed") {
+			t.Fatal("scan or search")
+		}
+		must(t, transact(ctx, db, func(tx *sql.Tx) error {
+			for _, want := range []bool{true, false} {
+				ok, err := allowReply(tx, Event{Chat: -88661, Actor: 33, Arg: "abc"}, 20)
+				if err != nil || ok != want {
+					t.Fatal("cooldown", err)
+				}
+			}
+			return nil
+		}))
+	})
 	t.Run("keyword replies", func(t *testing.T) {
 		cfg := defaults()
 		cfg.KeywordEnabled = true

@@ -87,17 +87,24 @@ type Chat struct {
 	ID          int64
 	Type, Title string
 }
+type Entity struct{ Type, URL string }
 type Message struct {
-	ID     int64 `json:"message_id"`
-	Text   string
-	From   User
-	Chat   Chat
-	Date   int64
-	Sender *Chat    `json:"sender_chat"`
-	Reply  *Message `json:"reply_to_message"`
-	Topic  int64    `json:"message_thread_id"`
-	To     int64    `json:"migrate_to_chat_id"`
-	Old    int64    `json:"migrate_from_chat_id"`
+	Caption                                                  string
+	Entities                                                 []Entity
+	CaptionEntities                                          []Entity        `json:"caption_entities"`
+	Forward                                                  json.RawMessage `json:"forward_origin"`
+	Photo, Video, Document, Audio, Sticker, Animation, Voice json.RawMessage
+	EditDate                                                 int64 `json:"edit_date"`
+	ID                                                       int64 `json:"message_id"`
+	Text                                                     string
+	From                                                     User
+	Chat                                                     Chat
+	Date                                                     int64
+	Sender                                                   *Chat    `json:"sender_chat"`
+	Reply                                                    *Message `json:"reply_to_message"`
+	Topic                                                    int64    `json:"message_thread_id"`
+	To                                                       int64    `json:"migrate_to_chat_id"`
+	Old                                                      int64    `json:"migrate_from_chat_id"`
 }
 type Member struct {
 	User     User
@@ -146,7 +153,8 @@ type Change struct {
 	New  Member `json:"new_chat_member"`
 }
 type Update struct {
-	ID      int64 `json:"update_id"`
+	Edited  *Message `json:"edited_message"`
+	ID      int64    `json:"update_id"`
 	Message *Message
 	Me      *Change `json:"my_chat_member"`
 	Change  *Change `json:"chat_member"`
