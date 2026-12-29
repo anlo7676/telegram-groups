@@ -17,18 +17,19 @@ import (
 const metricSQL = "INSERT INTO daily_metrics VALUES(FLOOR((UNIX_TIMESTAMP()+28800)/86400),?,1) ON DUPLICATE KEY UPDATE amount=amount+1"
 
 type Service struct {
-	db            *sql.DB
-	api           Client
-	bot           User
-	observe       bool
-	local         bool
-	last          atomic.Int64
-	backlog       atomic.Bool
-	locks         [127]sync.Mutex
-	login         chan struct{}
-	writer        int64
-	loginRate     loginLimiter
-	menuLanguages []string
+	keywordReplies sync.Map
+	db             *sql.DB
+	api            Client
+	bot            User
+	observe        bool
+	local          bool
+	last           atomic.Int64
+	backlog        atomic.Bool
+	locks          [127]sync.Mutex
+	login          chan struct{}
+	writer         int64
+	loginRate      loginLimiter
+	menuLanguages  []string
 }
 
 func (s *Service) lock(chat int64) *sync.Mutex { return &s.locks[uint64(chat)%uint64(len(s.locks))] }
@@ -61,25 +62,34 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			return err
 		}
 		var next int64
-		keywords := make(map[int64]Rules)
+		keywords := make(map[int64]keywordMatcher)
 		for _, u := range list {
 			next = max(next, u.ID+1)
 			chat, state, e := normalize(u, s.bot)
+			var dynamicReply string
 			if !s.observe && e.Kind == "" && keywordCandidate(u.Message) {
-				r, ok := keywords[chat.ID]
+				m, ok := keywords[chat.ID]
 				if !ok {
 					var raw []byte
 					err := t.QueryRowContext(ctx, "SELECT rules FROM managed_groups WHERE chat=? AND active_after>=0", chat.ID).Scan(&raw)
 					if err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err
 					}
-					if err == nil && json.Unmarshal(raw, &r) != nil {
-						r = Rules{}
+					var r Rules
+					if err == nil && json.Unmarshal(raw, &r) == nil && r.KeywordEnabled {
+						m, err = r.compileKeywords()
+						if err != nil {
+							slog.Warn("invalid keyword rules", "chat", chat.ID)
+						}
 					}
-					keywords[chat.ID] = r
+					keywords[chat.ID] = m
 				}
-				if k := r.matchKeyword(u.Message.Text); k != nil {
+				if i, reply := m.match(u.Message.Text); i >= 0 {
+					k := m.rules[i]
 					e.Kind, e.Msg, e.Arg = "keyword", u.Message.ID, digest(encode(k))
+					if k.Mode == "regex" && reply != k.Reply {
+						dynamicReply = reply
+					}
 				}
 			}
 			// Only actions and bot membership changes require a replay guard.
@@ -116,6 +126,9 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 			}
 			if e.Kind == "" {
 				continue
+			}
+			if dynamicReply != "" {
+				e.ReplyKey = s.cacheReply(dynamicReply)
 			}
 			if e.Kind == "answer" {
 				err := resolvePrompt(t.QueryRowContext(ctx, promptSQL, e.UID, e.Msg, e.UID, e.Msg), &e)

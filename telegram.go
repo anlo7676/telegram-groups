@@ -154,6 +154,7 @@ type Update struct {
 
 // Event deliberately omits ordinary chat text and reply bodies.
 type Event struct {
+	ReplyKey                                       string `json:",omitempty"`
 	Chat, UID, Actor, Seq, Date, Msg, Topic, Other int64
 	Kind, Arg, Name, SID, Phase                    string
 	IntendedUntil, PreviousOwned, FirstWait        int64 `json:",omitempty"`

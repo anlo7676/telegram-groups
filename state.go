@@ -237,7 +237,13 @@ func (s *Service) run(ctx context.Context, j Job) error {
 	if err := x.process(); err != nil {
 		return err
 	}
-	return x.finish()
+	if err := x.finish(); err != nil {
+		return err
+	}
+	if j.ReplyKey != "" {
+		s.keywordReplies.Delete(j.ReplyKey)
+	}
+	return nil
 }
 func (x *task) process() error {
 	switch x.Kind {
@@ -310,6 +316,13 @@ func (x *task) process() error {
 		}
 		for _, k := range x.rules.Keywords {
 			if digest(encode(k)) == x.Arg {
+				if x.ReplyKey != "" {
+					reply, ok := x.keywordReplies.Load(x.ReplyKey)
+					if !ok {
+						return nil
+					}
+					return x.deliverText(reply.(string))
+				}
 				return x.deliverText(k.Reply)
 			}
 		}

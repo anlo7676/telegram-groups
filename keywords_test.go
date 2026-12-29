@@ -12,21 +12,24 @@ func TestKeywordMatching(t *testing.T) {
 		{"如何", "contains", "second"},
 		{" 如何用API ", "exact", " exact "},
 	}
-	if r.matchKeyword("API") != nil {
+	m, err := r.compileKeywords()
+	must(t, err)
+	if i, _ := m.match("API"); i >= 0 {
 		t.Fatal("disabled by default")
 	}
 	r.KeywordEnabled = true
-	must(t, r.validateKeywords())
+	m, err = r.compileKeywords()
+	must(t, err)
 	for text, want := range map[string]string{" 如何用api\n": "exact", "如何用Api？": "first", "如何": "second"} {
-		if k := r.matchKeyword(text); k == nil || k.Reply != want {
-			t.Errorf("%q matched %v", text, k)
+		if _, got := m.match(text); got != want {
+			t.Errorf("%q matched %v", text, got)
 		}
 	}
-	if r.matchKeyword("问好") != nil {
+	if i, _ := m.match("问好"); i >= 0 {
 		t.Fatal("unexpected match")
 	}
 	for _, bad := range []KeywordRule{
-		{"Api", "contains", "duplicate"}, {" ", "exact", "test"}, {"test", "regex", "text"},
+		{"Api", "contains", "duplicate"}, {" ", "exact", "test"}, {"test", "invalid", "text"},
 		{"/help", "contains", "text"}, {"x", "exact", " "}, {"x", "exact", strings.Repeat("答", 501)},
 		{strings.Repeat("词", 65), "exact", "text"},
 	} {
@@ -40,6 +43,41 @@ func TestKeywordMatching(t *testing.T) {
 		r.Keywords = make([]KeywordRule, n)
 		if r.validateKeywords() == nil {
 			t.Fatal(n)
+		}
+	}
+}
+
+func TestRegexKeywords(t *testing.T) {
+	for _, pattern := range []string{"[", "(?=abc)", "(a)\\1", ".*", "^$", "a?", "a|", "(a*)+", "a{0,3}", `\b`, `^\b|hi`, strings.Repeat("字", 257)} {
+		r := Rules{Keywords: []KeywordRule{{pattern, "regex", "no"}}}
+		if r.validateKeywords() == nil {
+			t.Errorf("accepted %q", pattern)
+		}
+	}
+	for _, reply := range []string{"$2", "${2}", "$999999999999999999999999"} {
+		r := Rules{Keywords: []KeywordRule{{"(a)", "regex", reply}}}
+		if r.validateKeywords() == nil {
+			t.Errorf("accepted %q", reply)
+		}
+	}
+	r := Rules{KeywordEnabled: true, Keywords: []KeywordRule{
+		{`(?i)^查([a-z]+)-(\d+)$`, "regex", "$1编号${2}，$$ $0"},
+		{"查abc-1", "exact", "精确$1"},
+		{`^A$`, "regex", "大写"},
+		{`^a$`, "regex", "小写"},
+		{`^(问)?答$`, "regex", "$1"},
+		{"查", "contains", "包含"},
+		{`^回(.+)$`, "regex", "$1$1"},
+	}}
+	m, err := r.compileKeywords()
+	must(t, err)
+	for text, want := range map[string]string{
+		" 查aBC-123 ": "aBC编号123，$ 查aBC-123", "查ABC-1": "精确$1", "查": "包含",
+		"A": "大写", "a": "小写", "答": "", "问答": "问", "/查": "", "回$2": "$2$2",
+		"回" + strings.Repeat("中", 400): strings.Repeat("中", 500),
+	} {
+		if _, got := m.match(text); got != want {
+			t.Errorf("%q => %q, want %q", text, got, want)
 		}
 	}
 }

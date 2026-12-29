@@ -67,6 +67,21 @@ const { chromium } = require("playwright-core");
         await page.locator(".el-dialog .el-switch").first().click();
         await page.getByPlaceholder("关键词，如 群规").fill("群规");
         await page.getByPlaceholder("回复内容（纯文本）").fill("请查看置顶");
+        await page.getByRole("button", {name:/添加规则/}).click();
+        const second = page.locator(".keyword-row").nth(1);
+        await second.locator(".el-select").click();
+        await page.getByRole("option", {name:"正则匹配"}).click();
+        await second.getByPlaceholder("如 ^查询(.+)$").fill("^查询(.+)$");
+        await second.getByPlaceholder("回复内容（纯文本）").fill("编号 $1");
+        const sample = page.getByPlaceholder("输入测试消息，不会发送到群里");
+        await sample.fill("查询AbC");
+        await page.getByRole("button", {name:"测试匹配"}).click();
+        await page.getByText("命中第 2 条规则").waitFor();
+        await page.getByText("编号 AbC", {exact:true}).waitFor();
+        await sample.fill("无匹配");
+        await page.getByText("编号 AbC", {exact:true}).waitFor({state:"hidden"});
+        await page.getByRole("button", {name:"测试匹配"}).click();
+        await page.getByText("未匹配到规则").waitFor();
         const result=page.waitForResponse(r=>r.url().endsWith("/api/save"));
         await save.click();
         const response=await result;
@@ -76,7 +91,8 @@ const { chromium } = require("playwright-core");
         await box.locator("input").fill("-1");
         await box.locator(".el-button--primary").click();
         await page.getByPlaceholder("关键词，如 群规").waitFor();
-        if (await page.getByPlaceholder("回复内容（纯文本）").inputValue() !== "请查看置顶")
+        if (await page.getByPlaceholder("回复内容（纯文本）").first().inputValue() !== "请查看置顶" ||
+            await second.getByPlaceholder("如 ^查询(.+)$").inputValue() !== "^查询(.+)$")
           throw Error("keyword reply not persisted");
         await page.locator(".el-dialog .el-switch").first().click();
         let saves = 0;

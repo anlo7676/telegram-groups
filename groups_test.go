@@ -176,7 +176,7 @@ func TestMySQL(t *testing.T) {
 		case "/sendMessage":
 			msg++
 			body, _ := p["text"].(string)
-			if body == "群规 <详情>" {
+			if body == "群规 <详情>" || body == "编号 AbC" {
 				keywordReplies = append(keywordReplies, p)
 			}
 			if strings.HasPrefix(body, "欢迎 ") {
@@ -756,10 +756,31 @@ func TestMySQL(t *testing.T) {
 			count("SELECT COUNT(*) FROM members WHERE chat=-88882") != 0 {
 			t.Fatal("unexpected delivery or state change")
 		}
+		cfg.Keywords = []KeywordRule{{"^查询(.+)$", "regex", "编号 $1"}}
+		u.ID++
+		u.Message.Text = "查询AbC"
+		body := encode(Params{"rules": cfg, "sample": u.Message.Text})
+		request("POST", "keyword-test", body, "", 403)
+		if got := request("POST", "keyword-test", body, auth.CSRF, 200); !strings.Contains(got, "编号 AbC") {
+			t.Fatal(got)
+		}
+		exec("UPDATE managed_groups SET rules=? WHERE chat=-88882", encode(cfg))
+		must(t, s.ingest(ctx, []Update{u, u}))
+		if count("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='keyword' AND status='wait' AND payload NOT LIKE '%AbC%' AND payload->>'$.ReplyKey' IS NOT NULL") != 1 {
+			t.Fatal("capture leaked or missing reply key")
+		}
+		drain()
+		u.ID++
+		must(t, s.ingest(ctx, []Update{u}))
+		s.keywordReplies.Clear()
+		drain()
+		cfg.Keywords[0].Word = ".*"
+		request("POST", "keyword-test", encode(Params{"rules": cfg, "sample": "a"}), auth.CSRF, 400)
+		request("POST", "save", encode(Params{"rules": cfg, "chat": -88882}), auth.CSRF, 400)
 		mu.Lock()
 		defer mu.Unlock()
-		if len(keywordReplies) != 1 {
-			t.Fatal("expected one keyword reply")
+		if len(keywordReplies) != 2 || keywordReplies[1]["text"] != "编号 AbC" {
+			t.Fatal("expected one static and one dynamic reply")
 		}
 		p := keywordReplies[0]
 		if p["chat_id"] != float64(-88882) || p["message_thread_id"] != float64(42) ||

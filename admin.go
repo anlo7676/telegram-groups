@@ -172,7 +172,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			limit := int64(8192)
-			if r.URL.Path == "/api/save" {
+			if r.URL.Path == "/api/save" || r.URL.Path == "/api/keyword-test" {
 				limit = 64 << 10
 			}
 			r.Body = http.MaxBytesReader(w, r.Body, limit)
@@ -247,6 +247,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			Settings       Options
 			ConfirmPending *int
 			ConfirmOffline bool
+			Sample         string
 			Version        string
 		}
 		if !parse(r, &p) {
@@ -254,6 +255,21 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			return
 		}
 		action := strings.TrimPrefix(r.URL.Path, "/api/")
+		if action == "keyword-test" {
+			if len([]rune(p.Sample)) > 4096 {
+				http.Error(w, "测试文本最多 4096 字", 400)
+				return
+			}
+			p.Rules.KeywordEnabled = true
+			matcher, err := p.Rules.compileKeywords()
+			if err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
+			index, reply := matcher.match(p.Sample)
+			respond(w, Params{"matched": index >= 0, "number": index + 1, "reply": reply})
+			return
+		}
 		if action == "inspect" {
 			chat, me, err := s.inspect(r.Context(), p.Chat)
 			if err != nil {

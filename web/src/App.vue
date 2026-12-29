@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 type Row = Record<string, any>;
 const pages: Record<string, string> = {
@@ -207,6 +207,7 @@ function addGroup() {
   });
 }
 function edit(row: Row) {
+  sample.value = "";
   target.value = row;
   const source = row.rules || session.value.defaults;
   rule.value = {
@@ -215,6 +216,20 @@ function edit(row: Row) {
     keywords: (source.keywords || []).map((k: Row) => ({ ...k })),
   };
   modal.value = true;
+}
+const sample = ref("");
+const preview = ref<Row | null>(null);
+const previewKey = computed(() => JSON.stringify([target.value.chat, rule.value.keywords, sample.value]));
+watch(previewKey, () => { preview.value = null; });
+function testKeywords() {
+  run(async () => {
+    const key = previewKey.value;
+    preview.value = null;
+    const result = await api("keyword-test", {
+      sample: sample.value, rules: { keywords: rule.value.keywords },
+    });
+    if (key === previewKey.value) preview.value = result;
+  });
 }
 function addKeyword() {
   rule.value.keywords.push({ mode: "exact", word: "", reply: "" });
@@ -230,7 +245,7 @@ function save() {
       const word = k.word.trim();
       if (!word || word.startsWith("/") || !k.reply.trim())
         throw Error(`请填写第 ${index + 1} 条关键词和回复，关键词不能以 / 开头`);
-      const key = k.mode + ":" + word.toLowerCase();
+      const key = k.mode + ":" + (k.mode === "regex" ? word : word.toLowerCase());
       if (seen.has(key)) throw Error(`第 ${index + 1} 条关键词重复`);
       seen.add(key);
     }
@@ -558,20 +573,31 @@ onMounted(async () => {
           <small v-if="!rule.keyword_enabled && rule.keywords?.length">已暂停，保留 {{ rule.keywords.length }} 条规则</small>
         </el-form-item>
         <div v-if="rule.keyword_enabled || rule.keywords?.length" class="keywords">
-          <small>忽略大小写和首尾空格。精确匹配优先，否则按顺序回复第一条包含匹配。</small>
+          <small>精确匹配优先，其余按列表顺序取第一条。忽略首尾空格，只有正则默认区分大小写。</small>
           <div v-for="(item, i) in rule.keywords" :key="i" class="keyword-row">
             <el-select v-model="item.mode" aria-label="匹配方式">
               <el-option label="精确匹配" value="exact" />
               <el-option label="包含匹配" value="contains" />
+              <el-option label="正则匹配" value="regex" />
             </el-select>
-            <el-input v-model="item.word" placeholder="关键词，如 群规" maxlength="64" />
+            <el-input v-model="item.word" :placeholder="item.mode === 'regex' ? '如 ^查询(.+)$' : '关键词，如 群规'"
+              :maxlength="item.mode === 'regex' ? 256 : 64" />
             <el-button link type="danger" @click="rule.keywords.splice(i, 1)">删除</el-button>
             <el-input v-model="item.reply" type="textarea" placeholder="回复内容（纯文本）"
               :autosize="{ minRows: 2, maxRows: 5 }" maxlength="500" show-word-limit />
+            <small v-if="item.mode === 'regex'">Go RE2 语法，最多 256 字。用 (?i) 忽略大小写。回复中 $0 表示命中内容，$1、$2 表示捕获组，$$ 表示美元符号。展开后最多 500 字。</small>
           </div>
           <el-button link type="primary" :disabled="rule.keywords.length >= 10" @click="addKeyword">
             ＋ 添加规则（{{ rule.keywords.length }}/10）
           </el-button>
+          <div v-if="rule.keywords.length" class="keyword-test">
+            <el-input v-model="sample" type="textarea" maxlength="4096" placeholder="输入测试消息，不会发送到群里" />
+            <el-button :disabled="busy || !sample.trim()" @click="testKeywords">测试匹配</el-button>
+            <div v-if="preview" role="status">
+              {{ preview.matched ? `命中第 ${preview.number} 条规则` : "未匹配到规则" }}
+              <div v-if="preview.matched" class="keyword-preview">{{ preview.reply }}</div>
+            </div>
+          </div>
         </div>
         <el-form-item label="允许管理员删帖"
           ><el-switch v-model="rule.delete"
@@ -635,8 +661,22 @@ onMounted(async () => {
   gap: 8px;
   margin: 12px 0;
 }
-.keyword-row .el-textarea {
+.keyword-row .el-textarea, .keyword-row small {
   grid-column: 1 / -1;
+}
+.keyword-test {
+  display: grid;
+  justify-items: start;
+  gap: 8px;
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+}
+.keyword-preview {
+  white-space: pre-wrap;
+  padding: 8px 12px;
+  background: #edf6f8;
+  color: #14465a;
+  border-radius: 8px;
 }
 :root {
   font:
