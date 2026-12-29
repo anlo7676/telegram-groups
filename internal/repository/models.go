@@ -27,6 +27,16 @@ type Activity struct {
 	Passes     int32
 }
 
+type ActivityDay struct {
+	Chat        int64
+	DayID       int32
+	Messages    int64
+	ActiveUsers int64
+	Joins       int64
+	Departures  int64
+	Passes      int64
+}
+
 type AdminSession struct {
 	Digest   string
 	Username string
@@ -49,6 +59,12 @@ type Alert struct {
 	Chat    int64
 	Reason  string
 	Created int64
+}
+
+type AnnouncementProgress struct {
+	Chat      int64
+	Signature string
+	LastSlot  int64
 }
 
 type AnnouncementSlot struct {
@@ -93,6 +109,12 @@ type BotChat struct {
 	Kind  string
 	State string
 	Stamp int64
+}
+
+type ChatMove struct {
+	OldChat int64
+	NewChat int64
+	Moved   int64
 }
 
 type DailyMetric struct {
@@ -255,6 +277,7 @@ type ScheduledJob struct {
 	Updated     int64
 	TargetChat  sql.NullInt64
 	NeedsReview sql.NullInt16
+	ArchivedAt  int64
 }
 
 type Setting struct {
@@ -316,6 +339,13 @@ type VerificationSession struct {
 	Notice           int64
 	Ended            int64
 	SubmissionFailed bool
+}
+
+type ViolationDay struct {
+	Chat   int64
+	DayID  int32
+	Reason string
+	Amount int64
 }
 
 type Warning struct {

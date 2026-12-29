@@ -92,6 +92,12 @@ func testAccess(t *testing.T, s *Service, db *sql.DB, req func(string, string, s
 	if n != 1 {
 		t.Fatal("double counted")
 	}
+	must(t, db.QueryRow("SELECT active_users FROM activity_days WHERE chat=-5521").Scan(&n))
+	if n != 1 {
+		t.Fatal("daily aggregate")
+	}
+	req("GET", "tickets?before=[1000]", "", "", 200)
+	req("GET", "violations?since=1&until=9999999999", "", "", 200)
 	cfg.Community.Commands = "/price=50"
 	cfg.Guard.Action = "log"
 	cfg.Guard.BlockMedia = "photo"

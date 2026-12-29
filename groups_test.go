@@ -138,7 +138,7 @@ func TestMySQL(t *testing.T) {
 	})
 	exec := func(q string, args ...any) { t.Helper(); _, e := db.Exec(q, args...); must(t, e) }
 	count := func(q string) int { t.Helper(); var n int; must(t, db.QueryRow(q).Scan(&n)); return n }
-	for _, table := range strings.Fields("review_monitor purge_messages member_profiles activity invitations alerts rule_history tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
+	for _, table := range strings.Fields("chat_moves announcement_progress activity_days violation_days review_monitor purge_messages member_profiles activity invitations alerts rule_history tickets applications announcement_slots access_list warnings arrivals raids traffic reply_limits guard_hits member_checks external_mutes settings polling_state telegram_updates bot_chats managed_groups members verification_prompts verification_sessions scheduled_jobs daily_metrics moderation_actions message_deliveries admin_users admin_sessions audit_logs migration_map") {
 		exec("DELETE FROM " + table)
 	}
 	var mu sync.Mutex
@@ -905,6 +905,7 @@ func TestMySQL(t *testing.T) {
 		}
 	})
 	testScanAndMonitor(t, s, db)
+	testLifecycle(t, s, db)
 	request("POST", "logout", "{}", auth.CSRF, 200)
 	request("GET", "overview", "", "", 401)
 	if os.Getenv("CHECK_UI") == "1" {

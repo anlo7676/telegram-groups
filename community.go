@@ -1,7 +1,6 @@
 package groups
 
 import (
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -126,7 +125,7 @@ func (x *task) communityTask() error {
 	c := x.rules.Community
 	switch x.Kind {
 	case "bulletin":
-		if c.Announcement == "" || x.Phase != digest(encode(c)) || x.Date < now()-120 {
+		if c.Announcement == "" || x.Phase != digest(encode(c)) || x.Date < now()-int64(catchup/time.Second)-60 {
 			return nil
 		}
 		return x.deliverText(c.Announcement)
@@ -305,25 +304,7 @@ func (c Community) due(at time.Time) bool {
 	}
 	return c.Weekday == 0 || c.Weekday == (int(at.Weekday())+6)%7+1
 }
-func (s *Service) schedule(ctx context.Context, chat int64, c Community, at time.Time) error {
-	if s.observe || !c.due(at) {
-		return nil
-	}
-	slot := at.Truncate(time.Minute).Unix()
-	return transact(ctx, s.db, func(t *sql.Tx) error {
-		if err := s.fence(ctx, t); err != nil {
-			return err
-		}
-		res, err := t.Exec("INSERT IGNORE INTO announcement_slots VALUES(?,?)", chat, slot)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return nil
-		}
-		return queue(t, Event{Kind: "bulletin", Chat: chat, Date: slot, Phase: digest(encode(c))}, now())
-	})
-}
+
 func (x *task) welcomeParams(p Params) error {
 	c := x.rules.Community
 	if c.Welcome == "" {

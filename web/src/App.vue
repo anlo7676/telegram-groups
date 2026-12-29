@@ -77,6 +77,7 @@ const titles: Record<string, string> = {
   amount: "次数",
   detail: "详情",
   deadline: "答题截止",
+  archived_at: "归档时间",
   failures: "巡检连续失败",
   last_attempt: "最近巡检",
   next_check: "下次重试",
@@ -326,6 +327,10 @@ const query = ref("");
 const since = ref(""),
   until = ref("");
 const rangePages = [
+  "activity",
+  "violations",
+  "ranking",
+  "invites",
   "members",
   "jobs",
   "hits",
@@ -527,6 +532,7 @@ const fmt = (key: string, value: any) =>
       : [
             "expires",
             "completed_at",
+            "archived_at",
             "last_attempt",
             "next_check",
             "checked",
@@ -593,13 +599,20 @@ async function run(fn: () => Promise<void>) {
 const cursors: string[] = [];
 async function load(name = tab.value, n = page.value) {
   let before = "";
-  if (["jobs", "members"].includes(name) && n > 1) {
+  if (
+    ["jobs", "members", "history", "tickets", "actions", "deliveries"].includes(
+      name,
+    ) &&
+    n > 1
+  ) {
     if (n > page.value) {
       const last = rows.value.at(-1)!;
       cursors[n] = JSON.stringify(
         name === "jobs"
           ? [Number(last.status === "review"), last.id]
-          : [Number(last.phase === "review"), last.stamp, last.chat, last.uid],
+          : name === "members"
+            ? [Number(last.phase === "review"), last.stamp, last.chat, last.uid]
+            : [last.job ?? last.id],
       );
     }
     before = "&before=" + encodeURIComponent(cursors[n]);

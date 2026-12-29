@@ -182,6 +182,9 @@ func (s *Service) ingest(ctx context.Context, list []Update) error {
 				if _, err := t.Exec("INSERT INTO activity(chat,day_id,uid,messages) VALUES(?,?,?,1) ON DUPLICATE KEY UPDATE messages=messages+1", chat.ID, dayID(msg.Date), msg.From.ID); err != nil {
 					return err
 				}
+				if _, err := t.Exec("INSERT INTO activity_days SELECT chat,day_id,1,(messages=1),0,0,0 FROM activity WHERE chat=? AND day_id=? AND uid=? ON DUPLICATE KEY UPDATE messages=activity_days.messages+1,active_users=activity_days.active_users+VALUES(active_users)", chat.ID, dayID(msg.Date), msg.From.ID); err != nil {
+					return err
+				}
 			}
 			if u.Me != nil && chat.ID < 0 && (state == "kicked" || state == "left" || u.Me.Old.admin() && (!u.Me.New.admin() || u.Me.Old.Restrict && !u.Me.New.Restrict || u.Me.Old.Delete && !u.Me.New.Delete || u.Me.Old.Invite && !u.Me.New.Invite)) {
 				if err := alert(t, chat.ID, "机器人离群或管理权限减少"); err != nil {
@@ -516,6 +519,9 @@ func (s *Service) dispatch(ctx context.Context) {
 func (s *Service) prune(ctx context.Context) {
 	for ctx.Err() == nil {
 		o := s.options()
+		if err := s.retire(ctx); err != nil {
+			slog.Warn("lifecycle cleanup failed")
+		}
 		// Running tasks have bounded HTTP and SQL calls. After a lost DB write,
 		// leave stale actions for reconciliation without replaying a possible mutation.
 		if !s.observe {
@@ -527,7 +533,7 @@ func (s *Service) prune(ctx context.Context) {
 			condition string
 			days      int64
 		}{
-			{"alerts WHERE created", o.LogDays}, {"rule_history WHERE created", o.AuditDays}, {"tickets WHERE created", o.LogDays}, {"applications WHERE deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 8}, {"purge_messages WHERE stamp", 2}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
+			{"alerts WHERE created", o.LogDays}, {"rule_history WHERE created", o.AuditDays}, {"tickets WHERE status NOT IN ('open','queued','check') AND created", o.LogDays}, {"applications WHERE processing=0 AND status NOT IN ('check','approve','decline') AND deadline", 7}, {"announcement_slots WHERE slot", 8}, {"arrivals WHERE stamp", 8}, {"purge_messages WHERE stamp", 2}, {"traffic WHERE stamp", 1}, {"reply_limits WHERE stamp", 1}, {"guard_hits WHERE created", o.LogDays}, {"external_mutes WHERE until_ts>0 AND until_ts", 0}, {"telegram_updates WHERE received", 7}, {"scheduled_jobs WHERE status='done' AND updated", 7},
 			{"verification_sessions WHERE ended>0 AND ended", 30}, {"moderation_actions WHERE created", o.LogDays},
 			{"message_deliveries WHERE created", o.LogDays}, {"audit_logs WHERE created", o.AuditDays}, {"admin_sessions WHERE expires", 0},
 		} {

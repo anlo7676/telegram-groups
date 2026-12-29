@@ -673,12 +673,38 @@ func (x *task) move(t *sql.Tx) error {
 	if _, err := t.Exec("INSERT IGNORE INTO bot_chats(chat,title,kind) SELECT ?,title,'supergroup' FROM bot_chats WHERE chat=?", x.Other, x.Chat); err != nil {
 		return err
 	}
-	for _, table := range []string{"member_profiles", "tickets", "access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
+	if _, err := t.Exec("INSERT INTO chat_moves VALUES(?,?,?)", x.Chat, x.Other, now()); err != nil {
+		return err
+	}
+	if err := moveScopes(t, x.Chat, x.Other); err != nil {
+		return err
+	}
+	for _, table := range []string{"applications", "activity", "activity_days", "violation_days", "invitations", "reply_limits", "rule_history", "guard_hits", "announcement_progress", "announcement_slots", "external_mutes", "member_profiles", "tickets", "access_list", "warnings", "arrivals", "raids", "member_checks", "managed_groups", "members", "verification_sessions"} {
 		if _, err := t.Exec("UPDATE "+table+" SET chat=? WHERE chat=?", x.Other, x.Chat); err != nil {
 			return err
 		}
 	}
-	if _, err := t.Exec("DELETE FROM external_mutes WHERE chat=?", x.Chat); err != nil {
+	if _, err := t.Exec("UPDATE external_mutes SET prompt=0,approved=FALSE,deadline=0,question='' WHERE chat=?", x.Other); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE managed_groups SET revision=revision+1 WHERE chat=?", x.Other); err != nil {
+		return err
+	}
+	// Message IDs belong to the old chat. Never delete, pin, or punish
+	// a member on the strength of an old message in a different chat.
+	if _, err := t.Exec("UPDATE managed_groups SET rules=JSON_SET(rules,'$.community.LogChat',?),revision=revision+1 WHERE rules->>'$.community.LogChat'=?", x.Other, fmt.Sprint(x.Chat)); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE tickets SET status='check',failure_reason='群升级，请重新核对原消息' WHERE chat=? AND status IN ('open','queued') AND kind='report'", x.Other); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE scheduled_jobs SET status='review',note='群升级，请核对旧消息',updated=? WHERE chat=? AND status='wait' AND kind IN ('guard','case_action','mod','del','ticket_notice','ticket_click','clean_event','keyword','self_unmute','decision','penalty','mute','unmute','batch')", now(), x.Chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE scheduled_jobs SET chat=?,payload=JSON_SET(payload,'$.Chat',?) WHERE chat=? AND status='review' AND kind<>'migrate'", x.Other, x.Other, x.Chat); err != nil {
+		return err
+	}
+	if _, err := t.Exec("UPDATE bot_chats SET kind='supergroup' WHERE chat=?", x.Other); err != nil {
 		return err
 	}
 	if _, err := t.Exec("UPDATE bot_chats SET state='migrated' WHERE chat=?", x.Chat); err != nil {

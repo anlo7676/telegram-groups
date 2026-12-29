@@ -9,6 +9,8 @@ services:
       DB_DSN: ${DB_DSN:?configure a dedicated MySQL user}
       BOT_TOKEN: ${BOT_TOKEN:?configure the bot token}
       BOT_MODE: ${BOT_MODE:-observe}
+      STATS_DAYS: "${STATS_DAYS:-180}"
+      POLICY_DAYS: "${POLICY_DAYS:-90}"
       METRICS_TOKEN: "${METRICS_TOKEN:-}"
       ALERT_CHAT_ID: "${ALERT_CHAT_ID:-}"
       LOCAL_CLASSIFIER_PORT: "${LOCAL_CLASSIFIER_PORT:-}"

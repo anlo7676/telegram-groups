@@ -54,6 +54,9 @@ func (x *task) activity(t *sql.Tx) error {
 			return err
 		}
 	}
+	if _, e := t.Exec("INSERT INTO activity_days VALUES(?,?,0,0,?,?,?) ON DUPLICATE KEY UPDATE joins=joins+VALUES(joins),departures=departures+VALUES(departures),passes=passes+VALUES(passes)", x.Chat, day, join, leave, pass); e != nil {
+		return e
+	}
 	_, err := t.Exec("INSERT INTO activity(chat,day_id,uid,joins,departures,passes) VALUES(?,?,?,?,?,?) ON DUPLICATE KEY UPDATE joins=joins+VALUES(joins),departures=departures+VALUES(departures),passes=passes+VALUES(passes)", x.Chat, day, x.UID, join, leave, pass)
 	return err
 }
@@ -76,6 +79,9 @@ func (s *Service) filterFor(chat int64, raw []byte, after int64) groupFilter {
 		return f
 	}
 	f.guard = r.Guard
+	if r.Guard.Pattern != "" {
+		f.guard.compiled, _ = compilePattern(KeywordRule{Word: r.Guard.Pattern})
+	}
 	f.commands, _ = customCommands(r.Community.Commands)
 	m, err := r.compileKeywords()
 	if err != nil {

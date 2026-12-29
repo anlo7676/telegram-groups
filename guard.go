@@ -11,6 +11,7 @@ import (
 )
 
 type Guard struct {
+	compiled                                                         *regexp.Regexp
 	FloodAction                                                      string
 	NightStart, NightEnd, NewHours                                   int
 	BlockMedia                                                       string
@@ -128,7 +129,11 @@ func (g Guard) content(m *Message) (string, bool) {
 		}
 	}
 	if g.Pattern != "" {
-		if re, err := regexp.Compile(g.Pattern); err == nil && re.MatchString(text) {
+		re := g.compiled
+		if re == nil {
+			re, _ = regexp.Compile(g.Pattern)
+		}
+		if re != nil && re.MatchString(text) {
 			return "正则审核", link
 		}
 	}
@@ -225,15 +230,22 @@ func (x *task) guardAction() error {
 		g.Action = "review"
 		x.Arg = "本机分类器建议复核"
 	}
-	res, err := x.db.ExecContext(x.ctx, "INSERT IGNORE INTO guard_hits VALUES(?,?,?,?,?,?,?)", x.ID, x.Chat, x.Msg, x.UID, x.Arg, g.Action, now())
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		var first int64
-		if err = x.db.QueryRowContext(x.ctx, "SELECT job FROM guard_hits WHERE chat=? AND msg=?", x.Chat, x.Msg).Scan(&first); err != nil || first != x.ID {
-			return err
+	var first int64
+	err = transact(x.ctx, x.db, func(tx *sql.Tx) error {
+		at := now()
+		res, e := tx.Exec("INSERT IGNORE INTO guard_hits VALUES(?,?,?,?,?,?,?)", x.ID, x.Chat, x.Msg, x.UID, x.Arg, g.Action, at)
+		if e != nil {
+			return e
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return tx.QueryRow("SELECT job FROM guard_hits WHERE chat=? AND msg=?", x.Chat, x.Msg).Scan(&first)
+		}
+		first = x.ID
+		_, e = tx.Exec("INSERT INTO violation_days VALUES(?,?,?,1) ON DUPLICATE KEY UPDATE amount=amount+1", x.Chat, dayID(at), x.Arg)
+		return e
+	})
+	if err != nil || first != x.ID {
+		return err
 	}
 	switch g.Action {
 	case "review":

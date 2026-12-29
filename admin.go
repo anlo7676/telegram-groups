@@ -451,6 +451,14 @@ func (s *Service) routes(site fs.FS) http.Handler {
        ON DUPLICATE KEY UPDATE revision=revision+1,active_after=IF(active_after<0,UNIX_TIMESTAMP(),active_after),rules=?`, p.Chat, encode(p.Rules), encode(p.Rules)); err != nil {
 					return err
 				}
+				if p.Rules.Community.Announcement != "" {
+					sig := digest(encode(p.Rules.Community))
+					if _, e := t.Exec("INSERT INTO announcement_progress VALUES(?,?,?) ON DUPLICATE KEY UPDATE last_slot=IF(signature=VALUES(signature),last_slot,VALUES(last_slot)),signature=VALUES(signature)", p.Chat, sig, now()/60*60-60); e != nil {
+						return e
+					}
+				} else if _, e := t.Exec("DELETE FROM announcement_progress WHERE chat=?", p.Chat); e != nil {
+					return e
+				}
 				if pending > 0 {
 					_, err := t.Exec(`INSERT INTO scheduled_jobs(chat,uid,kind,payload,due,updated)
      SELECT m.chat,m.uid,'cancel',JSON_OBJECT('Kind','cancel','Chat',m.chat,'UID',m.uid,'SID',m.sid),?,?
@@ -640,10 +648,10 @@ const pendingSQL = "SELECT COUNT(*) FROM members WHERE chat=? AND phase IN ('hel
 var views = map[string]string{
 	"history":      "SELECT id,chat,username,rules,created FROM rule_history ORDER BY id DESC",
 	"alerts":       "SELECT chat,reason,created FROM alerts ORDER BY id DESC",
-	"activity":     "SELECT * FROM (SELECT chat,day_id*86400-28800 AS created,SUM(messages) AS messages,SUM(messages>0) AS active_users,SUM(joins) AS joins,SUM(departures) AS departures,SUM(passes) AS passes FROM activity GROUP BY day_id,chat) d ORDER BY created DESC,chat",
+	"activity":     "SELECT chat,day_id*86400-28800 AS created,messages,active_users,joins,departures,passes FROM activity_days ORDER BY day_id DESC,chat DESC",
 	"ranking":      "SELECT chat,uid,day_id*86400-28800 AS created,messages FROM activity ORDER BY day_id DESC,messages DESC,chat,uid",
 	"invites":      "SELECT chat,source,day_id*86400-28800 AS created,joins FROM invitations ORDER BY day_id DESC,joins DESC,chat,source",
-	"violations":   "SELECT * FROM (SELECT chat,reason,COUNT(*) AS amount,MAX(created) AS created FROM guard_hits GROUP BY chat,reason) d ORDER BY amount DESC,chat,reason",
+	"violations":   "SELECT chat,reason,amount,day_id*86400-28800 AS created FROM violation_days ORDER BY day_id DESC,amount DESC,chat,reason",
 	"applications": "SELECT chat,uid,seq AS id,IF(processing>0,'processing',status) AS status,created,deadline FROM (SELECT * FROM applications WHERE current_round=1) current_app ORDER BY created DESC,seq DESC",
 	"tickets":      "SELECT id,chat,uid,actor,kind,msg,detail,requested_action,job_id,status,failure_reason,completed_at,created FROM tickets ORDER BY id DESC",
 	"overview": `SELECT (SELECT COUNT(*) FROM managed_groups) managed,
@@ -672,7 +680,7 @@ var views = map[string]string{
  LEFT JOIN member_checks c USING(chat,uid)
  LEFT JOIN member_profiles p USING(chat,uid)
  LEFT JOIN access_list a USING(chat,uid) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC`,
-	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
+	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,archived_at,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
 	"actions":    "SELECT job,chat,uid,actor,action,result,created FROM moderation_actions ORDER BY job DESC",
 	"deliveries": "SELECT job,chat,msg,status,created FROM message_deliveries ORDER BY job DESC",
 	"audit":      "SELECT username,action,chat,uid,created FROM audit_logs ORDER BY id DESC",
@@ -698,6 +706,13 @@ func (s *Service) scopedList(r *http.Request, acl access) ([]Params, error) {
 			return nil, errConflict
 		}
 		switch {
+		case (view == "actions" || view == "deliveries" || view == "tickets" || view == "history") && len(values) == 1:
+			column := "id"
+			if view == "actions" || view == "deliveries" {
+				column = "job"
+			}
+			clauses = append(clauses, column+"<?")
+			args = append(args, values[0])
 		case r.URL.Path == "/api/jobs" && len(values) == 2:
 			clauses = append(clauses, "(needs_review<? OR (needs_review=? AND id<?))")
 			args = []any{values[0], values[0], values[1]}
@@ -725,10 +740,15 @@ func (s *Service) scopedList(r *http.Request, acl access) ([]Params, error) {
 		if fields == "" || len(term) > 240 {
 			return nil, errConflict
 		}
-		clauses = append(clauses, "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ', "+fields+")))>0")
-		args = append(args, term)
+		if expr, params := numericSearch(view, term); expr != "" {
+			clauses = append(clauses, expr)
+			args = append(args, params...)
+		} else {
+			clauses = append(clauses, "LOCATE(LOWER(?),LOWER(CONCAT_WS(' ', "+fields+")))>0")
+			args = append(args, term)
+		}
 	}
-	dateField := map[string]string{"members": "stamp", "jobs": "due", "actions": "created", "audit": "created", "hits": "created", "deliveries": "created", "warnings": "created", "tickets": "created", "applications": "created", "alerts": "created", "history": "created"}[view]
+	dateField := map[string]string{"members": "stamp", "jobs": "due", "actions": "created", "audit": "created", "hits": "created", "deliveries": "created", "warnings": "created", "tickets": "created", "applications": "created", "alerts": "created", "history": "created", "activity": "day_id", "ranking": "day_id", "invites": "day_id", "violations": "day_id"}[view]
 	if dateField != "" {
 		for _, limit := range []struct{ key, sign string }{{"since", ">="}, {"until", "<"}} {
 			raw := r.URL.Query().Get(limit.key)
@@ -740,6 +760,13 @@ func (s *Service) scopedList(r *http.Request, acl access) ([]Params, error) {
 				return nil, errConflict
 			}
 			clauses = append(clauses, dateField+limit.sign+"?")
+			if dateField == "day_id" {
+				if limit.sign == "<" {
+					v = dayID(v-1) + 1
+				} else {
+					v = dayID(v)
+				}
+			}
 			args = append(args, v)
 		}
 	}
