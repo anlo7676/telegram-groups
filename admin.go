@@ -220,15 +220,19 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			http.Error(w, "无法核对授权", 403)
 			return
 		}
+		if r.Method == "GET" && r.URL.Path == "/api/runtime" {
+			respond(w, Params{"poll": s.last.Load(), "connections": s.db.Stats().InUse, "time": now()})
+			return
+		}
 		if r.Method == "GET" && r.URL.Path == "/api/review-status" {
 			id, e := strconv.ParseInt(r.URL.Query().Get("id"), 10, 64)
 			var status, note string
-			var group int64
+			var group, uid int64
 			if e != nil || id <= 0 {
 				http.Error(w, "编号无效", 400)
 				return
 			}
-			if e = s.db.QueryRowContext(r.Context(), "SELECT status,note,chat FROM scheduled_jobs WHERE id=? AND kind='review'", id).Scan(&status, &note, &group); e != nil {
+			if e = s.db.QueryRowContext(r.Context(), "SELECT status,note,chat,uid FROM scheduled_jobs WHERE id=? AND kind='review'", id).Scan(&status, &note, &group, &uid); e != nil {
 				http.Error(w, "无法获取复核结果", 503)
 				return
 			}
@@ -236,7 +240,18 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "无此群权限", 403)
 				return
 			}
-			respond(w, Params{"status": status, "note": note})
+			out := Params{"status": status, "note": note}
+			if status == "review" || status == "done" {
+				var live, reason string
+				var checked int64
+				if e = s.db.QueryRowContext(r.Context(), "SELECT live,reason,checked FROM member_checks WHERE chat=? AND uid=?", group, uid).Scan(&live, &reason, &checked); e == nil {
+					out["live"], out["reason"], out["checked"] = live, reason, checked
+				} else if !errors.Is(e, sql.ErrNoRows) {
+					http.Error(w, "核对信息不可用", 503)
+					return
+				}
+			}
+			respond(w, out)
 			return
 		}
 		if r.Method == "GET" {
@@ -249,7 +264,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				http.Error(w, "查询失败", 400)
 				return
 			}
-			respond(w, Params{"csrf": sess.Csrf, "user": sess.Username, "role": acl.role, "bot": s.bot.Username, "observe": s.observe, "poll": s.last.Load(), "connections": s.db.Stats().InUse, "items": data, "defaults": defaults(), "settings": s.options()})
+			respond(w, Params{"csrf": sess.Csrf, "user": sess.Username, "role": acl.role, "bot": s.bot.Username, "observe": s.observe, "time": now(), "poll": s.last.Load(), "connections": s.db.Stats().InUse, "items": data, "defaults": defaults(), "settings": s.options()})
 			return
 		}
 		if r.Method != "POST" || r.Header.Get("X-CSRF-Token") != sess.Csrf {
@@ -393,6 +408,20 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			if err := t.QueryRow("SELECT EXISTS(SELECT 1 FROM admin_sessions WHERE digest=? AND expires>UNIX_TIMESTAMP() FOR SHARE)", id).Scan(&validSession); err != nil || !validSession {
 				return errConflict
 			}
+			var batchID string
+			var targets, details any
+			if action == "batch" || action == "list" {
+				batchID = randomID()
+				targets = encode(p.IDs)
+				detail := Params{"policy": p.Policy, "count": len(p.IDs)}
+				if action == "list" {
+					detail["expires"] = p.Expires
+					detail["reason"] = p.Reason
+				} else {
+					detail["versions"] = p.Versions
+				}
+				details = encode(detail)
+			}
 			switch action {
 			case "grant":
 				if err := grantAccess(t, sess.Username, p.User, p.Policy, p.IDs); err != nil {
@@ -400,7 +429,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 				}
 				action = fmt.Sprintf("grant %s %.40s", p.Policy, p.User)
 			case "batch":
-				if err := queueBatch(t, p.Chat, p.IDs, p.Policy, p.Versions); err != nil {
+				if err := queueBatch(t, p.Chat, p.IDs, p.Policy, p.Versions, batchID); err != nil {
 					return err
 				}
 				action = "batch " + p.Policy
@@ -526,7 +555,7 @@ func (s *Service) routes(site fs.FS) http.Handler {
 			if p.ID > 0 {
 				action += " " + strconv.FormatInt(p.ID, 10)
 			}
-			_, err := t.Exec("INSERT INTO audit_logs(username,action,chat,uid,created) VALUES(?,?,?,?,?)", sess.Username, action, p.Chat, p.UID, now())
+			_, err := t.Exec("INSERT INTO audit_logs(username,action,chat,uid,created,batch_id,targets,details) VALUES(?,?,?,?,?,NULLIF(?,''),?,?)", sess.Username, action, p.Chat, p.UID, now(), batchID, targets, details)
 			return err
 		})
 		if err != nil {
@@ -680,10 +709,10 @@ var views = map[string]string{
  LEFT JOIN member_checks c USING(chat,uid)
  LEFT JOIN member_profiles p USING(chat,uid)
  LEFT JOIN access_list a USING(chat,uid) ORDER BY needs_review DESC,stamp DESC,chat DESC,uid DESC`,
-	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,archived_at,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
+	"jobs":       "SELECT id,chat,uid,kind,status,attempts,note,due,batch_id,archived_at,IF(status='review',payload->>'$.IntendedUntil',NULL) AS intended_until FROM scheduled_jobs FORCE INDEX (job_list) ORDER BY needs_review DESC,id DESC",
 	"actions":    "SELECT job,chat,uid,actor,action,result,created FROM moderation_actions ORDER BY job DESC",
 	"deliveries": "SELECT job,chat,msg,status,created FROM message_deliveries ORDER BY job DESC",
-	"audit":      "SELECT username,action,chat,uid,created FROM audit_logs ORDER BY id DESC",
+	"audit":      "SELECT username,action,chat,uid,batch_id,CAST(targets AS CHAR) AS targets,CAST(details AS CHAR) AS details,created FROM audit_logs ORDER BY id DESC",
 	"admins":     "SELECT username,access_role,CAST(scope_ids AS CHAR) AS scope_ids,IF(totp='','未启用','已启用') AS otp FROM admin_users ORDER BY username",
 }
 
@@ -736,11 +765,17 @@ func (s *Service) scopedList(r *http.Request, acl access) ([]Params, error) {
 		}
 	}
 	if term := strings.TrimSpace(r.URL.Query().Get("q")); term != "" {
-		fields := map[string]string{"members": "chat,uid,name,phase,review_from,c.username,p.handle,c.live,c.reason", "jobs": "id,chat,uid,kind,status,note", "groups": "b.chat,b.title,b.state", "hits": "chat,uid,reason,decision", "actions": "chat,uid,actor,action,result", "audit": "chat,uid,username,action", "deliveries": "job,chat,msg,status"}[strings.TrimPrefix(r.URL.Path, "/api/")]
+		fields := map[string]string{"members": "chat,uid,name,phase,review_from,c.username,p.handle,c.live,c.reason", "jobs": "id,chat,uid,kind,status,note,batch_id", "groups": "b.chat,b.title,b.state", "hits": "chat,uid,reason,decision", "actions": "chat,uid,actor,action,result", "audit": "chat,uid,username,action,batch_id,targets", "deliveries": "job,chat,msg,status"}[strings.TrimPrefix(r.URL.Path, "/api/")]
 		if fields == "" || len(term) > 240 {
 			return nil, errConflict
 		}
-		if expr, params := numericSearch(view, term); expr != "" {
+		if _, e := hex.DecodeString(term); e == nil && len(term) == 32 && (view == "jobs" || view == "audit") {
+			clauses = append(clauses, "batch_id=?")
+			args = append(args, term)
+			query = strings.Replace(query, " FORCE INDEX (job_list)", "", 1)
+		} else if expr, params := numericSearch(view, term); expr != "" {
+			query = strings.Replace(query, " FORCE INDEX (job_list)", "", 1)
+			query = strings.Replace(query, " FORCE INDEX (member_list)", "", 1)
 			clauses = append(clauses, expr)
 			args = append(args, params...)
 		} else {

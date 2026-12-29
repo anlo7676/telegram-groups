@@ -16,6 +16,36 @@ const { chromium } = require("playwright-core");
     await page.locator("input").nth(1).fill("local password");
     await page.getByRole("button", { name: "登录" }).click();
     await page.locator("article").first().waitFor();
+    await page.route("**/api/runtime", (r) => r.abort(), { times: 1 });
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await page.getByText("状态获取失败", { exact: true }).waitFor();
+    await page.route(
+      "**/api/runtime",
+      (r) => r.fulfill({ json: { poll: 0, connections: 1 } }),
+      { times: 1 },
+    );
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await page.getByText("等待轮询", { exact: true }).waitFor();
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await page.getByText("轮询正常", { exact: true }).waitFor();
+    await page.route(
+      "**/api/applications?*",
+      async (route) => {
+        const response = await route.fetch();
+        const data = await response.json();
+        data.items = [
+          { chat: -1, uid: 33, id: 19, status: "check", deadline: 1700000000 },
+        ];
+        await route.fulfill({ response, json: data });
+      },
+      { times: 1 },
+    );
     for (const name of [
       "入群申请",
       "举报申诉",
@@ -36,6 +66,23 @@ const { chromium } = require("playwright-core");
     ]) {
       await page.getByRole("button", { name, exact: true }).click();
       await page.getByRole("heading", { name, exact: true }).waitFor();
+      if (name === "入群申请") {
+        const date = await page.evaluate(() =>
+          new Date(1700000000000).toLocaleString(),
+        );
+        await page.getByText(date, { exact: true }).first().waitFor();
+        await page
+          .getByRole("button", { name: "已核对，转人工" })
+          .first()
+          .waitFor();
+      }
+      if (name === "群组管理") {
+        await page
+          .locator(".el-table")
+          .getByText(/消息审核/)
+          .first()
+          .waitFor();
+      }
       if (name === "成员管理") {
         await page.route("**/api/review", async (route) => {
           const body = route.request().postDataJSON();
@@ -43,11 +90,19 @@ const { chromium } = require("playwright-core");
           await route.fulfill({ json: { job: 101 } });
         });
         await page.route("**/api/review-status?id=101", (route) =>
-          route.fulfill({ json: { status: "done", note: "" } }),
+          route.fulfill({
+            json: {
+              status: "done",
+              note: "",
+              live: "member",
+              reason: "已核对",
+              checked: 1,
+            },
+          }),
         );
         await page.getByRole("button", { name: "重新核对" }).first().click();
         await page.locator(".el-message-box .el-button--primary").click();
-        await page.getByText("成员核对完成").waitFor();
+        await page.getByText(/成员核对完成.*普通成员/).waitFor();
         await page
           .locator("header [aria-label='刷新']:not(.is-loading)")
           .first()
@@ -176,6 +231,19 @@ const { chromium } = require("playwright-core");
     await menu.click();
     await nav.getByRole("button", { name: "数据概览" }).click();
     await nav.waitFor({ state: "hidden" });
+    await page.locator("article").first().waitFor();
+    await page.route(
+      "**/api/runtime",
+      (route) => route.fulfill({ status: 401 }),
+      { times: 1 },
+    );
+    await page.evaluate(() =>
+      document.dispatchEvent(new Event("visibilitychange")),
+    );
+    await page.getByRole("heading", { name: "登录群管理后台" }).waitFor();
+    await page.locator("input").nth(0).fill("qa");
+    await page.locator("input").nth(1).fill("local password");
+    await page.getByRole("button", { name: "登录" }).click();
     await page.locator("article").first().waitFor();
     await page.getByRole("button", { name: "退出" }).click();
     await page.locator("input").first().waitFor();

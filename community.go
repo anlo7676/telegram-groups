@@ -269,6 +269,16 @@ func decide(t *sql.Tx, chat, uid, number int64, op string) error {
 	return queue(t, Event{Kind: "decision", Chat: chat, UID: uid, Op: op, SID: sid, Date: now()}, now())
 }
 func ticketAction(t *sql.Tx, chat, id int64, op string) error {
+	if op == "reconcile" {
+		res, e := t.Exec("UPDATE tickets SET status='checked',completed_at=? WHERE id=? AND chat=? AND status='check'", now(), id, chat)
+		if e != nil {
+			return e
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return errConflict
+		}
+		return nil
+	}
 	var uid, msg, created int64
 	var kind string
 	if err := t.QueryRow("SELECT uid,msg,kind,created FROM tickets WHERE chat=? AND id=? AND status='open' FOR UPDATE", chat, id).Scan(&uid, &msg, &kind, &created); err != nil {

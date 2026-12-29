@@ -3,6 +3,7 @@ package groups
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"github.com/go-sql-driver/mysql"
 	"net/http"
 	"net/http/httptest"
@@ -29,6 +30,7 @@ func TestRecoveryFlows(t *testing.T) {
 	ctx := context.Background()
 	exec := func(q string, a ...any) { t.Helper(); _, e := db.Exec(q, a...); must(t, e) }
 	var code atomic.Int32
+	var until atomic.Int64
 	sv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/getChatMember" {
 			var p struct {
@@ -40,7 +42,12 @@ func TestRecoveryFlows(t *testing.T) {
 				return
 			}
 			m := Member{Status: "member", User: User{ID: p.ID}}
-			if p.ID == 99 {
+			if p.ID == 200 && until.Load() > 0 {
+				m.Status = "restricted"
+				m.Present = true
+				m.Until = until.Load()
+			}
+			if p.ID == 99 || p.ID == 201 {
 				m.Status = "creator"
 			}
 			respond(w, Params{"ok": true, "result": m})
@@ -50,6 +57,15 @@ func TestRecoveryFlows(t *testing.T) {
 			w.WriteHeader(n)
 			respond(w, Params{"error_code": n})
 			return
+		}
+		if r.URL.Path == "/restrictChatMember" {
+			var data struct {
+				Until int64 `json:"until_date"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&data); err != nil {
+				t.Error(err)
+			}
+			until.Store(data.Until)
 		}
 		respond(w, Params{"ok": true, "result": true})
 	}))
@@ -160,4 +176,36 @@ func TestRecoveryFlows(t *testing.T) {
 	check("SELECT concat(status,processing) FROM applications WHERE seq=2", "check0")
 	txn(func(tx *sql.Tx) error { return decide(tx, -11, 124, 2, "reconcile") })
 	check("SELECT status FROM applications WHERE seq=2", "manual")
+	code.Store(0)
+	var reviewID int64
+	must(t, db.QueryRow("SELECT id FROM tickets WHERE uid=126").Scan(&reviewID))
+	txn(func(tx *sql.Tx) error { return ticketAction(tx, -11, reviewID, "reconcile") })
+	check("SELECT COUNT(*) FROM scheduled_jobs WHERE kind='case_action' AND status='wait'", "0")
+	r.Mute = true
+	exec("UPDATE managed_groups SET rules=? WHERE chat=-11", encode(r))
+	exec("INSERT INTO members(chat,uid,phase) VALUES(-11,200,'passed'),(-11,201,'passed')")
+	txn(func(tx *sql.Tx) error {
+		return queueBatch(tx, -11, []int64{200, 201}, "mute", map[int64]string{200: "1", 201: "1"}, "batch-test")
+	})
+	do()
+	do()
+	check("SELECT COUNT(*) FROM members WHERE uid=200 AND manual_until>UNIX_TIMESTAMP()", "1")
+	check("SELECT COUNT(*) FROM members WHERE uid=201 AND manual_until=0", "1")
+	txn(func(tx *sql.Tx) error {
+		return queueBatch(tx, -11, []int64{200}, "unmute", map[int64]string{200: "2"}, "unmute-test")
+	})
+	do()
+	check("SELECT COUNT(*) FROM members WHERE uid=200 AND manual_until=0 AND owned=-1", "1")
+	exec("INSERT INTO access_list VALUES(-11,202,'black','',0)")
+	txn(func(tx *sql.Tx) error {
+		return queue(tx, Event{Kind: "join", Chat: -11, UID: 202, Arg: "member", Date: now() - 600, Seq: 250}, now())
+	})
+	do()
+	exec("UPDATE members SET seq=251,phase='passed',stamp=UNIX_TIMESTAMP() WHERE uid=202")
+	do()
+	check("SELECT COUNT(*) FROM moderation_actions WHERE uid=202", "0")
+	check("SELECT phase FROM members WHERE uid=202", "passed")
+	ticket(201)
+	do()
+	check("SELECT status FROM tickets WHERE uid=201", "skipped")
 }

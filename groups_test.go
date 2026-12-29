@@ -555,6 +555,7 @@ func TestMySQL(t *testing.T) {
 		return w.Body.String()
 	}
 	request("GET", "overview", "", "", 401)
+	request("GET", "runtime", "", "", 401)
 	var auth struct{ CSRF string }
 	must(t, json.Unmarshal([]byte(request("POST", "login", `{"user":"qa","pass":"local password"}`, "", 200)), &auth))
 	if !cookie.HttpOnly || !cookie.Secure || cookie.SameSite != http.SameSiteStrictMode || auth.CSRF == "" {
@@ -566,6 +567,7 @@ func TestMySQL(t *testing.T) {
 		}
 		request("GET", path, "", "", 200)
 	}
+	request("GET", "runtime", "", "", 200)
 	request("POST", "save", "{}", "", 403)
 	request("POST", "settings", encode(Params{"settings": Options{30, 45, 4}}), auth.CSRF, 200)
 	if s.options().SessionHours != 4 {
@@ -783,6 +785,9 @@ func TestMySQL(t *testing.T) {
 			t.Fatal("undo")
 		}
 		request("POST", "list", encode(Params{"chat": -88662, "ids": []int64{33, 704}, "policy": "white"}), auth.CSRF, 200)
+		if count("SELECT COUNT(*) FROM audit_logs WHERE chat=-88662 AND batch_id IS NOT NULL AND JSON_LENGTH(targets)=2 AND details->>'$.policy'='white'") != 1 {
+			t.Fatal("missing list audit")
+		}
 		if count("SELECT COUNT(*) FROM access_list WHERE policy='white'") != 2 {
 			t.Fatal("batch")
 		}

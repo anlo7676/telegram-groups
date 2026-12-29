@@ -33,186 +33,16 @@ import {
   SwitchButton,
   Menu,
   Search,
-  CircleCheck,
-  View,
   Close,
-  ArrowRight,
-  Connection,
 } from "@element-plus/icons-vue";
 import { ElMessage, ElMessageBox } from "element-plus";
 type Row = Record<string, any>;
-const pages: Record<string, string> = {
-  overview: "数据概览",
-  activity: "成员增长与活跃",
-  ranking: "发言排行",
-  invites: "邀请统计",
-  violations: "违规统计",
-  history: "规则历史",
-  alerts: "运行告警",
-  groups: "群组管理",
-  applications: "入群申请",
-  tickets: "举报申诉",
-  members: "成员管理",
-  hits: "违规记录",
-  warnings: "违规警告",
-  lists: "黑白名单",
-  raids: "入群防护",
-  jobs: "任务队列",
-  actions: "群管操作",
-  deliveries: "消息投递",
-  legacy: "历史群管",
-  audit: "后台审计",
-  admins: "系统设置",
-};
-const titles: Record<string, string> = {
-  chat: "群 ID",
-  access_role: "角色",
-  scope_ids: "授权群组",
-  messages: "消息数",
-  active_users: "活跃人数",
-  joins: "入群",
-  departures: "离群",
-  passes: "验证通过",
-  source: "邀请来源",
-  amount: "次数",
-  detail: "详情",
-  deadline: "答题截止",
-  archived_at: "归档时间",
-  failures: "巡检连续失败",
-  last_attempt: "最近巡检",
-  next_check: "下次重试",
-  requested_action: "请求操作",
-  job_id: "关联任务",
-  failure_reason: "处理说明",
-  completed_at: "处理时间",
-  uid: "成员 ID",
-  live: "实时权限",
-  reason: "原因",
-  checked: "核对时间",
-  joined_at: "入群时间",
-  verified_at: "通过时间",
-  remaining: "手动禁言剩余秒数",
-  restriction: "限制记录",
-  warn_count: "有效警告",
-  last_warning: "最近警告",
-  decision: "策略",
-  policy: "名单类型",
-  expires: "到期时间",
-  revoked: "已撤销",
-  level_no: "防护等级",
-  name: "成员",
-  title: "群名称",
-  kind: "类型",
-  state: "状态",
-  phase: "成员状态",
-  review_from: "复核前状态",
-  pending: "待验证人数",
-  manual_until: "手动禁言至",
-  stamp: "成员变动",
-  job: "任务",
-  msg: "消息",
-  status: "处理状态",
-  attempts: "失败次数",
-  intended_until: "预期限制截止时间",
-  note: "备注",
-  due: "计划时间",
-  actor: "操作人",
-  action: "事件",
-  result: "结果",
-  delivery: "消息投递",
-  created: "记录时间",
-  username: "管理员",
-  otp: "二次验证",
-  managed: "已管理群组",
-  review: "待复核成员",
-  waiting: "等待验证",
-  muted: "手动禁言中",
-  failed: "需核对任务",
-  queued: "到期待处理",
-  queue_lag: "最长等待（秒）",
-  passed: "已通过验证",
-  today_join: "今日入群",
-  today_pass: "今日通过",
-  today_fail: "今日未通过",
-  api_errors: "今日 API 异常",
-  id: "编号",
-  source_id: "历史编号",
-};
-const labels: Row = {
-  unlocking: "等待解禁",
-  kicking: "等待移出",
-  pending: "待验证",
-  held: "待补验",
-  review: "需人工复核",
-  passed: "验证通过",
-  left: "已离群",
-  none: "普通成员",
-  kicked: "已移出",
-  wait: "等待执行",
-  running: "执行中",
-  sending: "发送中",
-  done: "已完成",
-  sent: "已送达",
-  denied: "已拒绝",
-  unknown: "结果未知",
-  uncertain: "结果待核实",
-  disable_offline: "离线停用",
-  seen: "已发现",
-  member: "普通成员",
-  administrator: "管理员",
-  supergroup: "超级群",
-  group: "普通群",
-  notice: "入群提示",
-  prompt: "发送题目",
-  timeout: "验证超时",
-  join: "新成员",
-  answer: "答题",
-  cleanup: "消息清理",
-  welcome: "欢迎消息",
-  processing: "执行中",
-  check: "结果待核对",
-  skipped: "未执行",
-  queued: "等待执行",
-  failed: "执行失败",
-  ban: "封禁",
-  warn: "警告",
-  delete: "删帖",
-  ignore: "忽略",
-  close: "结案",
-  black_pending: "等待黑名单核查",
-  open: "待处理",
-  manual: "人工审核",
-  approved: "已批准",
-  declined: "已拒绝",
-  approve: "审批中",
-  decline: "拒绝中",
-  report: "举报",
-  appeal: "申诉",
-  ticket: "工单通知",
-  decision: "申请处理",
-  application: "入群申请",
-  bulletin: "定时消息",
-  case_action: "工单操作",
-  keyword: "关键词回复",
-  guard: "消息审核",
-  mod: "群管命令",
-  penalty: "自动处罚",
-  black: "黑名单",
-  white: "白名单",
-  filter: "免审核",
-  verify: "免验证",
-  scan: "成员巡检",
-  mute: "禁言",
-  unmute: "解除禁言",
-  self_unmute: "自助解禁",
-  choose_unmute: "选择解禁群组",
-  ask_unmute: "自助解禁出题",
-  del: "删帖",
-  menu: "命令菜单",
-  clear_menu: "清理历史菜单",
-  external: "外部权限变化",
-};
-const login = reactive({ user: "", pass: "", code: "" });
+import { pages, labels, titles, fmt, ruleSummary, reviewInfo } from "./display";
+import { createApi, ApiError } from "./api";
+import Overview from "./Overview.vue";
+import SignIn from "./SignIn.vue";
+import CommunityRules from "./CommunityRules.vue";
+import GuardRules from "./GuardRules.vue";
 const session = ref<Row>({}),
   busy = ref(false),
   tab = ref("overview"),
@@ -496,21 +326,7 @@ const symbols: Record<string, typeof DataBoard> = {
   audit: Document,
   admins: Setting,
 };
-const metrics = computed<Row>(() => rows.value[0] || {});
-const summaries = [
-  { key: "managed", icon: ChatDotRound, page: "groups", tone: "blue" },
-  { key: "passed", icon: CircleCheck, page: "members", tone: "green" },
-  { key: "waiting", icon: Clock, page: "members", tone: "purple" },
-  { key: "review", icon: View, page: "members", tone: "orange" },
-];
-const results = computed(
-  () => Number(metrics.value.today_pass) + Number(metrics.value.today_fail),
-);
-const passShare = computed(() =>
-  results.value ? (100 * Number(metrics.value.today_pass)) / results.value : 0,
-);
-const formatCount = (value: unknown) =>
-  value == null ? "—" : Number(value).toLocaleString("zh-CN");
+
 function navigate(key: string) {
   run(async () => {
     await load(key, 1);
@@ -518,73 +334,28 @@ function navigate(key: string) {
     window.scrollTo(0, 0);
   });
 }
-const fmt = (key: string, value: any) =>
-  key === "intended_until"
-    ? value == null
-      ? "—"
-      : Number(value) === -1
-        ? "解除限制"
-        : Number(value) === 0
-          ? "长期限制"
-          : new Date(Number(value) * 1000).toLocaleString()
-    : key === "delivery" && value === "pending"
-      ? "待投递"
-      : [
-            "expires",
-            "completed_at",
-            "archived_at",
-            "last_attempt",
-            "next_check",
-            "checked",
-            "joined_at",
-            "verified_at",
-            "last_warning",
-            "due",
-            "stamp",
-            "manual_until",
-            "created",
-          ].includes(key)
-        ? value
-          ? new Date(Number(value) * 1000).toLocaleString()
-          : "—"
-        : [
-              "kind",
-              "action",
-              "requested_action",
-              "result",
-              "delivery",
-              "status",
-              "phase",
-              "review_from",
-              "state",
-            ].includes(key)
-          ? (labels[value] ?? value)
-          : value;
-class ApiError extends Error {
-  constructor(
-    readonly status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
-async function api(path: string, data?: Row) {
-  const res = await fetch("/api/" + path, {
-    method: data ? "POST" : "GET",
-    headers: {
-      "Content-Type": "application/json",
-      "X-CSRF-Token": session.value.csrf || "",
-    },
-    body: data ? JSON.stringify(data) : undefined,
+function clearSession() {
+  Object.assign(access, {
+    chat: "",
+    ids: "",
+    policy: "black",
+    reason: "",
+    days: 0,
   });
-  if (res.status === 401) {
-    session.value = {};
-    modal.value = false;
-  }
-  if (res.status === 412 && path === "save") return { confirmOffline: true };
-  if (!res.ok) throw new ApiError(res.status, await res.text());
-  return res.json();
+  Object.assign(grant, { user: "", role: "viewer", chats: "" });
+  tab.value = "overview";
+  page.value = 1;
+  search.value = query.value = since.value = until.value = sample.value = "";
+  preview.value = null;
+  cursors.length = 0;
+  session.value = {};
+  modal.value = false;
+  drawer.value = false;
+  selected.value = [];
+  rule.value = {};
+  target.value = {};
 }
+const api = createApi(() => session.value.csrf || "", clearSession);
 async function run(fn: () => Promise<void>) {
   if (busy.value) return;
   busy.value = true;
@@ -656,11 +427,9 @@ function saveOptions() {
     await refreshAfterWrite();
   });
 }
-function signIn() {
+function signIn(login: Row) {
   run(async () => {
     await api("login", login);
-    login.pass = "";
-    login.code = "";
     await load("overview", 1);
   });
 }
@@ -736,7 +505,9 @@ function handleCase(row: Row, policy: string) {
   run(async () => {
     await ElMessageBox.confirm(
       policy === "reconcile"
-        ? "请先在 Telegram 核对申请。确认后转为人工处理，不会重新发送审批请求。"
+        ? action === "ticket"
+          ? "请先在 Telegram 核对实际结果。确认后仅标记工单已核对，不会重复处罚。"
+          : "请先在 Telegram 核对申请。确认后转为人工处理，不会重新发送审批请求。"
         : `确认对群 ${row.chat} 的成员 ${row.uid} 执行「${policy}」？提交后请查看任务结果。`,
       "确认处理",
     );
@@ -891,12 +662,19 @@ function review(row: Row) {
           await new Promise((resolve) => setTimeout(resolve, 600));
           const state = await api("review-status?id=" + result.job);
           if (state.status === "done") {
-            if (state.note) ElMessage.warning(state.note);
-            else ElMessage.success("成员核对完成");
+            if (state.note)
+              ElMessage.warning(state.note + " · " + reviewInfo(state));
+            else ElMessage.success("成员核对完成 · " + reviewInfo(state));
             break;
           }
           if (state.status === "review") {
-            ElMessage.warning(task + " 未完成，" + state.note);
+            ElMessage.warning(
+              task +
+                " 未完成，" +
+                state.note +
+                " · 最近核对 " +
+                reviewInfo(state),
+            );
             break;
           }
           if (i === 5) ElMessage.info(task + " 仍在处理，请在任务队列查看结果");
@@ -918,44 +696,7 @@ onMounted(async () => {
 });
 </script>
 <template>
-  <div v-if="!session.user" class="signin">
-    <el-card class="box" shadow="never"
-      ><span class="mark" aria-hidden="true"
-        ><svg viewBox="0 0 40 40">
-          <path
-            fill="currentColor"
-            d="M6 19 32 8q2-1 1.5 2l-5 22q-.5 2-2.5.6L15 24l13-12-16 10-6-1q-2-.8 0-2Z"
-          /></svg></span
-      ><b>Telegram Groups</b>
-      <h1>登录群管理后台</h1>
-      <el-form label-position="top" @submit.prevent="signIn"
-        ><el-form-item label="管理员账号"
-          ><el-input v-model.trim="login.user" autocomplete="username"
-        /></el-form-item>
-        <el-form-item label="密码"
-          ><el-input
-            v-model="login.pass"
-            type="password"
-            autocomplete="current-password"
-            show-password
-        /></el-form-item>
-        <el-form-item label="动态验证码（如已启用）"
-          ><el-input
-            v-model.trim="login.code"
-            maxlength="6"
-            inputmode="numeric"
-            autocomplete="one-time-code"
-        /></el-form-item>
-        <el-button
-          native-type="submit"
-          :loading="busy"
-          type="primary"
-          style="width: 100%"
-          >登录</el-button
-        ></el-form
-      ></el-card
-    >
-  </div>
+  <SignIn v-if="!session.user" :busy="busy" @submit="signIn" />
   <div v-else class="layout">
     <component
       :is="mobile ? ElDrawer : 'aside'"
@@ -1038,7 +779,7 @@ onMounted(async () => {
             @click="
               run(async () => {
                 await api('logout', {});
-                session = {};
+                clearSession();
               })
             "
             >退出</el-button
@@ -1051,100 +792,12 @@ onMounted(async () => {
         type="warning"
         :closable="false"
       />
-      <template v-if="tab === 'overview'">
-        <div class="botline">
-          <span
-            class="status"
-            :class="{ late: !(session.poll * 1000 > Date.now() - 90000) }"
-            >{{
-              session.poll * 1000 > Date.now() - 90000 ? "轮询正常" : "等待轮询"
-            }}</span
-          ><b>@{{ session.bot }}</b
-          ><small>最近检查 {{ fmt("created", session.poll) }}</small>
-        </div>
-        <section class="summary" aria-label="群组与成员">
-          <template v-for="item in summaries" :key="item.key">
-            <article v-if="item.key in metrics">
-              <button
-                :title="`查看${pages[item.page]}`"
-                :class="item.tone"
-                @click="navigate(item.page)"
-              >
-                <span class="glyph"
-                  ><component :is="item.icon" aria-hidden="true"
-                /></span>
-                {{ titles[item.key] }}<ArrowRight aria-hidden="true" />
-                <strong>{{ formatCount(metrics[item.key]) }}</strong>
-              </button>
-            </article>
-          </template>
-        </section>
-        <div class="panels">
-          <section v-if="'today_pass' in metrics" class="panel">
-            <h2>今日验证 <small>北京时间</small></h2>
-            <div class="verification">
-              <div
-                title="今日通过次数 ÷（今日通过次数 + 今日未通过次数）"
-                class="ring"
-                :class="{ empty: !results }"
-                :style="{ '--pass': passShare + '%' }"
-              >
-                <div>
-                  <strong>{{
-                    results ? Number(passShare.toFixed(1)) + "%" : "—"
-                  }}</strong
-                  ><small>通过占比</small>
-                </div>
-              </div>
-              <dl>
-                <div
-                  v-for="key in ['today_join', 'today_pass', 'today_fail']"
-                  :key="key"
-                >
-                  <dt>{{ titles[key] }}</dt>
-                  <dd>{{ formatCount(metrics[key]) }}</dd>
-                </div>
-              </dl>
-            </div>
-          </section>
-          <section class="panel">
-            <h2>
-              处理状态<button class="text-link" @click="navigate('jobs')">
-                查看任务<ArrowRight aria-hidden="true" />
-              </button>
-            </h2>
-            <dl>
-              <template
-                v-for="key in ['failed', 'queued', 'queue_lag', 'muted']"
-                :key="key"
-              >
-                <div v-if="key in metrics">
-                  <dt>{{ titles[key] }}</dt>
-                  <dd
-                    :class="{
-                      attention: key === 'failed' && Number(metrics[key]) > 0,
-                    }"
-                  >
-                    {{ formatCount(metrics[key]) }}
-                  </dd>
-                </div></template
-              >
-            </dl>
-          </section>
-        </div>
-        <section class="panel system">
-          <h2><Connection aria-hidden="true" />系统运行</h2>
-          <div>
-            MySQL 连接 <b>{{ session.connections }} / 10</b>
-          </div>
-          <div v-if="'api_errors' in metrics">
-            {{ titles.api_errors }} <b>{{ formatCount(metrics.api_errors) }}</b>
-          </div>
-          <button class="text-link" @click="navigate('alerts')">
-            查看告警<ArrowRight aria-hidden="true" />
-          </button>
-        </section>
-      </template>
+      <Overview
+        v-if="tab === 'overview'"
+        :api="api"
+        :session="session"
+        @navigate="navigate"
+      />
       <template v-else>
         <el-card v-if="tab === 'admins'" shadow="never"
           ><h3>机器人与访问控制</h3>
@@ -1320,23 +973,7 @@ onMounted(async () => {
           >
           <el-table-column v-if="tab === 'groups'" label="规则" min-width="170"
             ><template #default="{ row }">{{
-              row.rules
-                ? ["verify", "mute", "self_unmute", "delete", "keyword_enabled"]
-                    .filter((k) => row.rules[k])
-                    .map(
-                      (k) =>
-                        (
-                          ({
-                            verify: "验证",
-                            mute: "禁言",
-                            self_unmute: "自助解禁",
-                            delete: "删帖",
-                            keyword_enabled: "关键词回复",
-                          }) as Row
-                        )[k],
-                    )
-                    .join(" · ") || "均已关闭"
-                : "未配置"
+              ruleSummary(row.rules)
             }}</template></el-table-column
           >
           <el-table-column
@@ -1383,6 +1020,13 @@ onMounted(async () => {
                 :disabled="busy || !reviewable"
                 @click="handleCase(row, 'reconcile')"
                 >已核对，转人工</el-button
+              ><el-button
+                v-else-if="tab === 'tickets' && row.status === 'check'"
+                link
+                type="primary"
+                :disabled="busy || !reviewable"
+                @click="handleCase(row, 'reconcile')"
+                >确认已核对</el-button
               ><template v-else-if="tab === 'tickets' && row.status === 'open'">
                 <el-button
                   v-for="(label, key) in row.kind === 'report'
@@ -1464,257 +1108,7 @@ onMounted(async () => {
       class="rules"
     >
       <el-form label-width="150px" label-position="left">
-        <details v-if="rule.community" class="policy">
-          <summary>入群申请、举报与公告</summary>
-          <el-input
-            type="textarea"
-            v-model="rule.community.Commands"
-            placeholder="自定义命令，每行 /price=请查看置顶消息"
-          />
-          <el-form-item label="入群申请"
-            ><el-select v-model="rule.community.Admission" placeholder="关闭">
-              <el-option label="关闭" value="" /><el-option
-                label="人工审批"
-                value="manual" /><el-option
-                label="答题通过自动批准"
-                value="quiz" /></el-select
-          ></el-form-item>
-          <el-checkbox v-model="rule.community.Reports"
-            >启用 /report 和私聊 /appeal</el-checkbox
-          >
-          <el-form-item label="通知群 ID"
-            ><el-input-number
-              v-model="rule.community.LogChat"
-              :max="0"
-              :controls="false"
-          /></el-form-item>
-          <el-input
-            type="textarea"
-            v-model="rule.community.Welcome"
-            maxlength="900"
-            placeholder="自定义欢迎消息"
-          />
-          <small
-            >支持 {name} {username} {id} {mention} {group} {count} {time}
-            {rules}</small
-          >
-          <el-input
-            v-model="rule.community.Photo"
-            placeholder="欢迎图片 HTTPS 地址"
-          />
-          <el-input v-model="rule.community.Button" placeholder="按钮文字" />
-          <el-input
-            v-model="rule.community.Link"
-            placeholder="按钮 HTTPS 链接"
-          />
-          <el-form-item label="欢迎保留秒数"
-            ><el-input-number
-              v-model="rule.community.WelcomeTTL"
-              :min="-1"
-              :max="86400"
-          /></el-form-item>
-          <small>0 默认 300 秒，-1 永久保留。</small>
-          <el-input
-            v-model="rule.community.Farewell"
-            placeholder="离群通知，可用 {name} 和 {id}"
-          />
-          <el-input
-            type="textarea"
-            v-model="rule.community.Announcement"
-            maxlength="3000"
-            placeholder="定时公告，留空关闭"
-          />
-          <template v-if="rule.community.Announcement">
-            <el-input
-              v-model="rule.community.Clock"
-              placeholder="北京时间 HH:mm"
-            />
-            <el-form-item label="每周几，0 每天"
-              ><el-input-number
-                v-model="rule.community.Weekday"
-                :min="0"
-                :max="7"
-            /></el-form-item>
-            <el-input
-              v-model="rule.community.Once"
-              placeholder="可选单次日期 YYYY-MM-DD，优先于周期"
-            />
-          </template>
-        </details>
-        <details v-if="rule.guard" class="policy">
-          <summary>安全防护和自动核对</summary>
-          <el-checkbox v-model="rule.guard.CleanService"
-            >清理进退群和置顶通知</el-checkbox
-          >
-          <el-checkbox v-model="rule.guard.StrictLift"
-            >自助解禁遇到混合权限时交管理员处理</el-checkbox
-          >
-          <el-checkbox v-model="rule.guard.Stats"
-            >统计活跃、增长与邀请来源</el-checkbox
-          >
-          <el-checkbox v-model="rule.guard.Tools">管理员扩展命令</el-checkbox>
-          <el-checkbox v-model="rule.guard.GlobalBan"
-            >启用全局黑名单</el-checkbox
-          >
-          <el-checkbox v-model="rule.guard.Emergency">紧急入群防护</el-checkbox>
-          <el-input
-            type="textarea"
-            v-model="rule.guard.RulesText"
-            placeholder="群规 /rules"
-          />
-          <el-input
-            v-model="rule.guard.Steps"
-            placeholder="处罚顺序 warn,10m,1h,1d,kick"
-          />
-          <el-form-item
-            v-for="(label, key) in {
-              WarnDays: '警告天数（默认30）',
-              AlertAt: '每分钟警戒人数',
-              RaidAt: '每分钟紧急人数',
-              RaidMinutes: '防护分钟',
-            }"
-            :key="key"
-            :label="label"
-          >
-            <el-input-number
-              :min="0"
-              :max="key === 'WarnDays' ? 365 : 1440"
-              v-model="rule.guard[key]"
-          /></el-form-item>
-          <small
-            >入群阈值 0
-            关闭。紧急模式下暂停欢迎和群内提示，未启用验证时临时禁言新成员。自动禁言需开启手动禁言。</small
-          >
-          <el-checkbox v-model="rule.guard.AutoCheck"
-            >每小时核对待复核成员</el-checkbox
-          >
-          <el-form-item label="关键词冷却（秒）"
-            ><el-input-number
-              v-model="rule.guard.Cooldown"
-              :min="0"
-              :max="86400"
-          /></el-form-item>
-          <el-form-item label="消息审核"
-            ><el-select v-model="rule.guard.Action" placeholder="关闭">
-              <el-option
-                v-for="(name, k) in {
-                  '': '关闭',
-                  log: '仅记录',
-                  review: '人工审核',
-                  delete: '删除',
-                  warn: '警告',
-                  steps: '阶梯处罚',
-                  mute: '定时禁言',
-                  kick: '移出',
-                  ban: '永久封禁',
-                }"
-                :key="k"
-                :value="k"
-                :label="name" /></el-select
-          ></el-form-item>
-          <template v-if="rule.guard.Action">
-            <el-form-item label="刷屏独立策略"
-              ><el-select
-                v-model="rule.guard.FloodAction"
-                placeholder="沿用审核策略"
-                ><el-option
-                  v-for="(label, key) in {
-                    '': '沿用审核策略',
-                    log: '仅记录',
-                    review: '复核',
-                    warn: '警告',
-                    delete: '删除',
-                    steps: '阶梯处罚',
-                    mute: '禁言',
-                    kick: '移出',
-                    ban: '封禁',
-                  }"
-                  :key="key"
-                  :value="key"
-                  :label="label" /></el-select
-            ></el-form-item>
-            <el-checkbox v-model="rule.guard.AI"
-              >本机 AI 辅助复核（发送正文至本机分类服务）</el-checkbox
-            >
-            <el-form-item label="新人保护小时"
-              ><el-input-number
-                v-model="rule.guard.NewHours"
-                :min="0"
-                :max="168"
-            /></el-form-item>
-            <small
-              >保护期内禁止链接和媒体。夜间时段使用北京时间，起止相同表示关闭。命中后执行上方审核策略。</small
-            >
-            <el-form-item
-              v-for="(label, key) in {
-                NightStart: '夜间开始时',
-                NightEnd: '夜间结束时',
-              }"
-              :key="key"
-              :label="label"
-              ><el-input-number v-model="rule.guard[key]" :min="0" :max="23"
-            /></el-form-item>
-            <el-select
-              multiple
-              placeholder="限制媒体类型"
-              :model-value="
-                (rule.guard.BlockMedia || '').split(',').filter(Boolean)
-              "
-              @update:model-value="
-                (values: string[]) => (rule.guard.BlockMedia = values.join(','))
-              "
-              ><el-option
-                v-for="(label, key) in {
-                  photo: '图片',
-                  video: '视频',
-                  animation: '动图',
-                  document: '文件',
-                  audio: '语音和音频',
-                  sticker: '贴纸',
-                }"
-                :key="key"
-                :label="label"
-                :value="key"
-            /></el-select>
-            <el-checkbox
-              v-for="(name, k) in {
-                Links: '网址',
-                Telegram: 'TG 链接',
-                Forward: '转发',
-                Mentions: '提及成员',
-                Emoji: '自定义表情',
-                ByTopic: '话题独立计数',
-              }"
-              :key="k"
-              v-model="rule.guard[k]"
-              >{{ name }}</el-checkbox
-            >
-            <el-input
-              type="textarea"
-              v-model="rule.guard.Words"
-              placeholder="敏感词，每行一个"
-            />
-            <el-input
-              v-model="rule.guard.Pattern"
-              placeholder="审核正则（可选）"
-            />
-            <small>以下为允许的最大条数或人数，0 表示关闭。</small>
-            <el-form-item
-              v-for="(name, k) in {
-                Flood: '10 秒发言',
-                Repeat: '30 秒重复',
-                Cross: '30 秒同文人数',
-                Media: '10 秒媒体',
-                Stickers: '10 秒贴纸',
-                LinkLimit: '60 秒链接',
-                Tags: '单条提及人数',
-              }"
-              :key="k"
-              :label="name"
-              ><el-input-number v-model="rule.guard[k]" :min="0" :max="500"
-            /></el-form-item>
-          </template>
-        </details>
+        <CommunityRules v-model="rule" /><GuardRules v-model="rule" />
         <el-form-item label="关键词回复">
           <el-switch
             v-model="rule.keyword_enabled"

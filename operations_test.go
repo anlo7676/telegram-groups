@@ -121,6 +121,19 @@ func testAccess(t *testing.T, s *Service, db *sql.DB, req func(string, string, s
 	}
 	exec("INSERT INTO members(chat,uid,phase) VALUES(-5521,33,'passed')")
 	req("POST", "batch", `{"chat":-5521,"ids":[33],"policy":"mute","versions":{"33":"0"}}`, csrf, 409)
+	req("POST", "batch", `{"chat":-5521,"ids":[33],"policy":"remind","versions":{"33":"1"}}`, csrf, 200)
+	must(t, db.QueryRow("SELECT COUNT(*) FROM scheduled_jobs j JOIN audit_logs a ON a.batch_id=j.batch_id WHERE j.chat=-5521 AND a.targets->>'$[0]'='33' AND a.details->>'$.policy'='remind'").Scan(&n))
+	if n != 1 {
+		t.Fatal("batch audit")
+	}
+	var key string
+	must(t, db.QueryRow("SELECT batch_id FROM audit_logs WHERE chat=-5521 AND batch_id IS NOT NULL LIMIT 1").Scan(&key))
+	for _, path := range []string{"audit", "jobs"} {
+		if !strings.Contains(req("GET", path+"?q="+key, "", "", 200), key) {
+			t.Fatal("batch search", path)
+		}
+	}
+	ingest()
 	if err = transact(ctx, db, func(tx *sql.Tx) error {
 		if e := alert(tx, -5521, "test"); e != nil {
 			return e

@@ -101,6 +101,9 @@ type AuditLog struct {
 	Chat     int64
 	Uid      int64
 	Created  int64
+	BatchID  sql.NullString
+	Targets  json.RawMessage
+	Details  json.RawMessage
 }
 
 type BotChat struct {
@@ -278,6 +281,7 @@ type ScheduledJob struct {
 	TargetChat  sql.NullInt64
 	NeedsReview sql.NullInt16
 	ArchivedAt  int64
+	BatchID     sql.NullString
 }
 
 type Setting struct {
