@@ -88,7 +88,10 @@ func TestOwnership(t *testing.T) {
 	}
 }
 func TestDatabaseBoundary(t *testing.T) {
-	for _, dsn := range []string{"root@tcp(localhost)/tg_groups", "worker@tcp(localhost)/aooln", "user@tcp(localhost)/"} {
+	db, err := openDB("telegram-groups@tcp(127.0.0.1:3306)/telegram-groups")
+	must(t, err)
+	must(t, db.Close())
+	for _, dsn := range []string{"root@tcp(localhost)/tg_groups", "worker@tcp(localhost)/aooln", "user@tcp(localhost)/", "worker@tcp(localhost)/telegram-groups", "root@tcp(localhost)/telegram-groups"} {
 		if _, err := openDB(dsn); err == nil {
 			t.Error("accepted unintended DB")
 		}

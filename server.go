@@ -26,8 +26,12 @@ func openDB(dsn string) (*sql.DB, error) {
 }
 func openWithTimeout(dsn string, readTimeout time.Duration) (*sql.DB, error) {
 	cfg, err := mysql.ParseDSN(dsn)
-	if err != nil || cfg.DBName != "tg_groups" && cfg.DBName != "tg_groups_test" || cfg.User == "" || cfg.User == "root" {
-		return nil, errors.New("use a dedicated tg_groups account and schema")
+	if err != nil || cfg.User == "" || cfg.User == "root" {
+		return nil, errors.New("use a dedicated database account")
+	}
+	if cfg.DBName != "tg_groups" && cfg.DBName != "tg_groups_test" &&
+		!(cfg.DBName == "telegram-groups" && cfg.User == "telegram-groups") {
+		return nil, errors.New("unsupported group database or account")
 	}
 	cfg.Timeout = 5 * time.Second
 	cfg.ReadTimeout = readTimeout
